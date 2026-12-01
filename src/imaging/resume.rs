@@ -113,10 +113,12 @@ enum Judged {
 
 fn judge(paths: Paths) -> Judged {
     let refuse = Judged::Refuse;
-    match fs::symlink_metadata(&paths.map) {
-        Ok(m) if m.is_file() => {}
-        Ok(_) => return refuse(format!("{} is not a regular file", paths.map.display())),
-        Err(e) => return refuse(format!("{}: {e}", paths.map.display())),
+    // Links are never followed: a resume writes to all of these.
+    if let Some((path, what)) = paths.irregular() {
+        return refuse(format!(
+            "{} is {what}; --resume uses only regular files, and leaves it as it is",
+            path.display()
+        ));
     }
     let loaded = fs::read(&paths.map)
         .map_err(super::map::LoadError::Io)
@@ -130,9 +132,8 @@ fn judge(paths: Paths) -> Judged {
             ));
         }
     };
-    let image_len = match fs::metadata(&paths.image) {
-        Ok(m) if m.is_file() => m.len(),
-        Ok(_) => return refuse(format!("{} is not a regular file", paths.image.display())),
+    let image_len = match fs::symlink_metadata(&paths.image) {
+        Ok(m) => m.len(),
         Err(_) => {
             return refuse(format!(
                 "its image {} is missing; the map is left as it is",
@@ -428,5 +429,66 @@ mod tests {
         assert_eq!(names(&found), ["short.img"]);
         assert_eq!(found.candidates[0].counts.missing, 10);
         assert!(found.warnings[0].contains("10 units past its end will be read again"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_are_never_followed() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("here");
+        let away = tmp.path().join("away");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&away).unwrap();
+        // One image for each file of it that is a link, or a directory.
+        let cases = [
+            ("a.img", "a link to an image elsewhere"),
+            ("b.img.map", "a link to a map elsewhere"),
+            ("c.img.json", "a link to a manifest"),
+            ("d.img.reads", "a link to a log"),
+            ("e.img.map.tmp", "a dangling link"),
+            ("f.img.json.tmp", "a directory"),
+        ];
+        for (file, what) in cases {
+            let name = &file[..file.find(".img").unwrap() + 4];
+            image(&dir, name, miles(), 10, |_| {});
+            let here = dir.join(file);
+            let there = away.join(file);
+            match what {
+                "a dangling link" => symlink(&there, &here).unwrap(),
+                "a directory" => fs::create_dir(&here).unwrap(),
+                _ => {
+                    if here.exists() {
+                        fs::rename(&here, &there).unwrap();
+                    } else {
+                        fs::write(&there, b"").unwrap();
+                    }
+                    symlink(&there, &here).unwrap();
+                }
+            }
+        }
+        let away_before: Vec<_> = fs::read_dir(&away)
+            .unwrap()
+            .map(|e| {
+                let p = e.unwrap().path();
+                (p.clone(), fs::read(&p).unwrap())
+            })
+            .collect();
+
+        let found = find(&dir).unwrap();
+        assert!(found.candidates.is_empty(), "{:?}", names(&found));
+        assert_eq!(found.warnings.len(), cases.len(), "{:#?}", found.warnings);
+        for ((file, _), warning) in cases.iter().zip(&found.warnings) {
+            let what = if file.starts_with('f') {
+                "is a directory"
+            } else {
+                "is a symbolic link"
+            };
+            assert!(warning.contains(&format!("{file} {what}")), "{warning}");
+        }
+        assert!(!away.join("e.img.map.tmp").exists());
+        for (path, bytes) in away_before {
+            assert_eq!(fs::read(&path).unwrap(), bytes, "{}", path.display());
+        }
     }
 }

@@ -144,6 +144,26 @@ impl Paths {
             .collect()
     }
 
+    /// The first of [`Paths::all`] that exists as anything but a regular
+    /// file, and what it is: a symbolic link (even one to a regular file,
+    /// or to nothing), a directory or something else. A strict resume
+    /// writes through none of them.
+    pub fn irregular(&self) -> Option<(PathBuf, &'static str)> {
+        self.all().into_iter().find_map(|p| {
+            let kind = p.symlink_metadata().ok()?.file_type();
+            let what = if kind.is_file() {
+                return None;
+            } else if kind.is_symlink() {
+                "a symbolic link"
+            } else if kind.is_dir() {
+                "a directory"
+            } else {
+                "not a regular file"
+            };
+            Some((p, what))
+        })
+    }
+
     /// `NAME.img`, `NAME.img.map`, `NAME.img.json` and `NAME.img.reads`.
     pub fn new(image: &Path) -> Self {
         let with = |ext: &str| {
@@ -354,6 +374,9 @@ pub fn capture(
     {
         return Err(Error::NotNew(path));
     }
+    if options.strict {
+        refuse_irregular(&paths)?;
+    }
     let existing = existing_map(&paths)?;
     if options.strict && existing.is_none() {
         return Err(Error::NotResumable(paths.map.clone()));
@@ -423,6 +446,18 @@ pub fn capture(
                 events(&Event::LinkLost(why));
             }
         }
+    }
+}
+
+/// For a strict resume: every file of the image that exists must be a
+/// regular file, not a link to follow.
+fn refuse_irregular(paths: &Paths) -> Result<(), Error> {
+    match paths.irregular() {
+        Some((path, what)) => Err(Error::Unverified(format!(
+            "{} is {what}, and --resume writes only to the image's own regular files",
+            path.display()
+        ))),
+        None => Ok(()),
     }
 }
 
@@ -749,10 +784,14 @@ impl<'o> Capture<'o> {
                         source.unit_size
                     )));
                 }
-                let image = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&paths.image)?;
+                let mut open = OpenOptions::new();
+                open.read(true).write(true);
+                #[cfg(unix)]
+                if options.strict {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    open.custom_flags(libc::O_NOFOLLOW);
+                }
+                let image = open.open(&paths.image)?;
                 map.trim_to(image.metadata()?.len());
                 (map, image, true)
             }
@@ -795,7 +834,11 @@ impl<'o> Capture<'o> {
         } else {
             capture.take_fingerprint(session, events)?;
         }
-        // Only now, with the disk checked, may the image change.
+        // Only now, with the disk checked, may the image change: for a
+        // strict resume, only through the image's own regular files.
+        if options.strict {
+            refuse_irregular(paths)?;
+        }
         let len = capture.image.metadata()?.len();
         capture.image.set_len(capacity.max(len))?;
         capture.flush()?;
@@ -2005,6 +2048,47 @@ mod tests {
         let (result, _) = run_named(&disk, &image, &chosen(), Some("miles"));
         assert!(result.unwrap().complete);
         assert_eq!(fs::read(&image).unwrap(), disk.image());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_strict_resume_writes_through_no_link() {
+        use std::os::unix::fs::symlink;
+        let disk = Arc::new(MemoryDisk::new(100, 512, None));
+        // Each file replaced by a link after the image was chosen.
+        for suffix in ["", ".map", ".json", ".reads", ".map.tmp", ".json.tmp"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let image = tmp.path().join("disk.img");
+            interrupted(&disk, &image, Some("miles"));
+            let found = super::super::resume::find(tmp.path()).unwrap();
+            let opts = Options {
+                expect: Some(found.candidates[0].expected.clone()),
+                ..strict()
+            };
+            let here = tmp.path().join(format!("disk.img{suffix}"));
+            let there = tmp.path().join("elsewhere");
+            if here.exists() {
+                fs::rename(&here, &there).unwrap();
+            }
+            symlink(&there, &here).unwrap();
+            let target = fs::read(&there).ok();
+            let (result, _) = run_named(&disk, &image, &opts, Some("miles"));
+            assert!(
+                matches!(&result, Err(Error::Unverified(why)) if why.contains("symbolic link")),
+                "{suffix}: {result:?}"
+            );
+            assert_eq!(fs::read(&there).ok(), target, "{suffix}");
+        }
+        // The explicit resume is as before: it follows a link to an image.
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("disk.img");
+        interrupted(&disk, &image, Some("miles"));
+        let there = tmp.path().join("elsewhere.img");
+        fs::rename(&image, &there).unwrap();
+        symlink(&there, &image).unwrap();
+        let (result, _) = run_named(&disk, &image, &options(), Some("miles"));
+        assert!(result.unwrap().complete);
+        assert_eq!(fs::read(&there).unwrap(), disk.image());
     }
 
     #[test]
