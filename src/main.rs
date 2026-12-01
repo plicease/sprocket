@@ -826,8 +826,10 @@ impl<W: Write> ProgressLine<W> {
 
     fn text(counts: &map::Counts) -> String {
         let total = counts.captured + counts.missing + counts.failed + counts.skipped;
-        let done = total - counts.missing;
-        // Rounded down, so only a run with nothing missing shows 100%.
+        // As in the --resume list: failed units are not done, skipped ones
+        // are. Rounded down, so only a run with every unit captured or
+        // skipped shows 100%.
+        let done = counts.captured + counts.skipped;
         format!(
             "{done}/{total} units ({}%), {} failed",
             (done * 100).checked_div(total).unwrap_or(100),
@@ -1377,7 +1379,7 @@ mod tests {
         progress.finish(Some(&counts(9, 0, 1)));
         assert_eq!(
             shown(&progress),
-            "\r5/10 units (50%), 0 failed\n\r10/10 units (100%), 1 failed\n"
+            "\r5/10 units (50%), 0 failed\n\r9/10 units (90%), 1 failed\n"
         );
     }
 
@@ -1387,6 +1389,25 @@ mod tests {
         progress.update(&counts(998, 2, 0), start);
         progress.finish(Some(&counts(999, 1, 0)));
         assert_eq!(shown(&progress), "\r999/1000 units (99%), 0 failed\n");
+    }
+
+    #[test]
+    fn failed_units_are_not_done() {
+        let (mut progress, start) = progress_line();
+        progress.update(&counts(999, 0, 1), start + Duration::from_secs(1));
+        progress.finish(Some(&counts(999, 0, 1)));
+        assert_eq!(shown(&progress), "\r999/1000 units (99%), 1 failed\n");
+    }
+
+    #[test]
+    fn skipped_units_are_done() {
+        let (mut progress, _) = progress_line();
+        progress.last = Some(counts(8, 0, 0));
+        progress.finish(Some(&map::Counts {
+            skipped: 2,
+            ..counts(8, 0, 0)
+        }));
+        assert_eq!(shown(&progress), "\r10/10 units (100%), 0 failed\n");
     }
 
     #[test]
