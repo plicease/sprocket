@@ -532,33 +532,7 @@ fn source_of(
 pub fn verify(map: &Map, now: &Source) -> Result<(), Error> {
     let was = &map.source;
     let unverified = |why: String| Err(Error::Unverified(why));
-    match (&was.host, now.host.name()) {
-        (map::Host::Unrecorded, _) => {
-            return unverified(
-                "the progress map does not record which machine was imaged (it was made by a \
-                 sprocket from before machine names were recorded)"
-                    .to_string(),
-            );
-        }
-        (map::Host::Unknown, _) => {
-            return unverified(
-                "the server advertised no machine name when imaging started, so the machine \
-                 cannot be checked"
-                    .to_string(),
-            );
-        }
-        (map::Host::Advertised { name }, None) => {
-            return unverified(format!(
-                "the image is of {name:?}, and the server advertises no machine name"
-            ));
-        }
-        (map::Host::Advertised { name }, Some(now)) if name != now => {
-            return unverified(format!(
-                "the image is of {name:?}, and this server is {now:?}"
-            ));
-        }
-        _ => {}
-    }
+    verify_host(&was.host, now.host.name())?;
     if was.kind != now.kind {
         return unverified(format!(
             "the disk was {}, and device {} is now {}",
@@ -594,6 +568,27 @@ pub fn verify(map: &Map, now: &Source) -> Result<(), Error> {
         );
     }
     Ok(())
+}
+
+/// For a strict resume: a server advertising `now` must be the machine
+/// that `was` records.
+pub fn verify_host(was: &map::Host, now: Option<&str>) -> Result<(), Error> {
+    let why = match (was, now) {
+        (map::Host::Advertised { name }, Some(now)) if name == now => return Ok(()),
+        (map::Host::Unrecorded, _) => "the progress map does not record which machine was imaged \
+             (it was made by a sprocket from before machine names were recorded)"
+            .to_string(),
+        (map::Host::Unknown, _) => "the server advertised no machine name when imaging started, \
+             so the machine cannot be checked"
+            .to_string(),
+        (map::Host::Advertised { name }, None) => {
+            format!("the image is of {name:?}, and the server advertises no machine name")
+        }
+        (map::Host::Advertised { name }, Some(now)) => {
+            format!("the image is of {name:?}, and this server is {now:?}")
+        }
+    };
+    Err(Error::Unverified(why))
 }
 
 fn describe_geometry(g: Option<map::Geometry>) -> String {
