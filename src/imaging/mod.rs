@@ -9,3 +9,4 @@ pub mod manifest;
 pub mod map;
 pub mod naming;
 pub mod reads;
+pub mod resume;
