@@ -56,6 +56,13 @@ pub struct Options {
     pub naming: Option<map::Naming>,
     /// Only start a new image: refuse to resume one that has a map.
     pub new_only: bool,
+    /// Only resume, and only an image whose machine and disk are verified
+    /// (`image --resume`): the server must advertise the name recorded in
+    /// the map, the disk must report the same kind, drive and volumes,
+    /// and every fingerprint unit must read the same. Anything that does
+    /// not match, or cannot be checked, is an error rather than a
+    /// question, and nothing is written before the checks pass.
+    pub strict: bool,
     /// Sync the image and save the map at least this often.
     pub sync_every: Duration,
     /// Times in a row to restart the link after a request gets no
@@ -78,6 +85,7 @@ impl Default for Options {
             geometry: None,
             naming: None,
             new_only: false,
+            strict: false,
             sync_every: Duration::from_secs(2),
             reconnects: 3,
             session: session::Options::default(),
@@ -212,6 +220,11 @@ pub enum Error {
     /// belong to (a manifest or reread log left behind), so it is not
     /// ours to replace or add to.
     Orphaned(PathBuf),
+    /// A strict resume was asked for, and there is no progress map.
+    NotResumable(PathBuf),
+    /// A strict resume could not verify that this is the machine and disk
+    /// imaged before: why.
+    Unverified(String),
     /// The progress map is damaged, so nothing says which of the image's
     /// units are good; the image and map are left as they are.
     MapUnusable {
@@ -255,6 +268,16 @@ impl fmt::Display for Error {
                 "{} exists without the image and progress map it belongs to; refusing to \
                  replace or add to it (move it aside to start a new image)",
                 path.display()
+            ),
+            Error::NotResumable(map) => write!(
+                f,
+                "{} does not exist, so there is nothing to resume",
+                map.display()
+            ),
+            Error::Unverified(why) => write!(
+                f,
+                "cannot resume: {why}. Nothing was changed: --resume continues an image only \
+                 when the server and disk are verified as the ones imaged before"
             ),
             Error::MapUnusable { map, why } => write!(
                 f,
@@ -320,6 +343,9 @@ pub fn capture(
         return Err(Error::NotNew(path));
     }
     let mut existing = existing_map(&paths)?;
+    if options.strict && existing.is_none() {
+        return Err(Error::NotResumable(paths.map.clone()));
+    }
     let mut capture: Option<Capture> = None;
     let mut previous_session = None;
     let mut lost = 0;
@@ -498,6 +524,78 @@ fn source_of(
     }
 }
 
+/// For a strict resume, before anything is read or written: the server
+/// must advertise the machine's name recorded in `map`, and the disk now
+/// described by `now` must be of the same kind, in the same drive, with
+/// the same volumes where both say; and `map` must have a fingerprint to
+/// check the disk's contents against.
+pub fn verify(map: &Map, now: &Source) -> Result<(), Error> {
+    let was = &map.source;
+    let unverified = |why: String| Err(Error::Unverified(why));
+    match (&was.host, now.host.name()) {
+        (map::Host::Unrecorded, _) => {
+            return unverified(
+                "the progress map does not record which machine was imaged (it was made by a \
+                 sprocket from before machine names were recorded)"
+                    .to_string(),
+            );
+        }
+        (map::Host::Unknown, _) => {
+            return unverified(
+                "the server advertised no machine name when imaging started, so the machine \
+                 cannot be checked"
+                    .to_string(),
+            );
+        }
+        (map::Host::Advertised { name }, None) => {
+            return unverified(format!(
+                "the image is of {name:?}, and the server advertises no machine name"
+            ));
+        }
+        (map::Host::Advertised { name }, Some(now)) if name != now => {
+            return unverified(format!(
+                "the image is of {name:?}, and this server is {now:?}"
+            ));
+        }
+        _ => {}
+    }
+    if was.kind != now.kind {
+        return unverified(format!(
+            "the disk was {}, and device {} is now {}",
+            was.kind, now.device, now.kind
+        ));
+    }
+    if let (Some(a), Some(b)) = (was.bios_drive, now.bios_drive)
+        && a != b
+    {
+        return unverified(format!(
+            "the disk was in BIOS drive {a:02X}h, and device {} is now drive {b:02X}h",
+            now.device
+        ));
+    }
+    if let (Some(a), Some(b)) = (&was.volumes, &now.volumes)
+        && (a != b || was.extended_partition != now.extended_partition)
+    {
+        let show = |v: &[Option<String>]| {
+            v.iter()
+                .map(|s| s.as_deref().unwrap_or("none"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        return unverified(format!(
+            "the disk's volume serial numbers were [{}], and are now [{}]",
+            show(a),
+            show(b)
+        ));
+    }
+    if map.fingerprint.is_empty() {
+        return unverified(
+            "the progress map has no fingerprint to check the disk's contents against".to_string(),
+        );
+    }
+    Ok(())
+}
+
 fn describe_geometry(g: Option<map::Geometry>) -> String {
     match g {
         Some(g) => format!("{}/{}/{}", g.cylinders, g.heads, g.sectors),
@@ -614,7 +712,6 @@ impl<'o> Capture<'o> {
                 (map, image, false)
             }
         };
-        image.set_len(capacity.max(image.metadata()?.len()))?;
         let mut capture = Self {
             paths: paths.clone(),
             options,
@@ -634,11 +731,17 @@ impl<'o> Capture<'o> {
             responses: 0,
         };
         if resumed {
+            if options.strict {
+                verify(&capture.map, &source)?;
+            }
             capture.check_geometry(&source, confirm)?;
             capture.check_fingerprint(session, confirm)?;
         } else {
             capture.take_fingerprint(session, events)?;
         }
+        // Only now, with the disk checked, may the image change.
+        let len = capture.image.metadata()?.len();
+        capture.image.set_len(capacity.max(len))?;
         capture.flush()?;
         events(&Event::Started {
             source: capture.map.source.clone(),
@@ -670,6 +773,9 @@ impl<'o> Capture<'o> {
                 "now {} units of {} bytes",
                 source.unit_count, source.unit_size
             )));
+        }
+        if self.options.strict {
+            verify(&self.map, &source)?;
         }
         self.check_geometry(&source, confirm)?;
         self.check_fingerprint(session, confirm)?;
@@ -738,6 +844,9 @@ impl<'o> Capture<'o> {
         question: Question,
         confirm: &mut dyn FnMut(&Question) -> bool,
     ) -> Result<(), Error> {
+        if self.options.strict {
+            return Err(Error::Unverified(question.to_string()));
+        }
         if !confirm(&question) {
             return Err(Error::Declined(question));
         }
@@ -1203,6 +1312,50 @@ mod tests {
         (result, events)
     }
 
+    /// As `run`, with the server advertising `name`.
+    fn run_named(
+        disk: &Arc<MemoryDisk>,
+        image: &Path,
+        options: &Options,
+        name: Option<&str>,
+    ) -> (Result<Summary, Error>, Vec<Event>) {
+        let (mut link, server) = serve_named(disk.clone(), 4090, name);
+        let mut events = Vec::new();
+        let result = capture(&mut link, image, options, &mut never, &mut |e| {
+            events.push(e.clone())
+        });
+        drop(link);
+        server.join().unwrap();
+        (result, events)
+    }
+
+    /// Every file of an image, as it is now.
+    fn snapshot(image: &Path) -> Vec<Option<Vec<u8>>> {
+        Paths::new(image)
+            .all()
+            .iter()
+            .map(|p| fs::read(p).ok())
+            .collect()
+    }
+
+    fn strict() -> Options {
+        Options {
+            strict: true,
+            recover: 1,
+            ..options()
+        }
+    }
+
+    /// An image of `disk` interrupted part way, by a server named `name`.
+    fn interrupted(disk: &Arc<MemoryDisk>, image: &Path, name: Option<&str>) {
+        let crashing = Options {
+            halt_after: Some(3),
+            ..options()
+        };
+        let (result, _) = run_named(disk, image, &crashing, name);
+        assert!(matches!(result, Err(Error::Halted)), "{result:?}");
+    }
+
     fn never(q: &Question) -> bool {
         panic!("unexpected question: {q}")
     }
@@ -1569,6 +1722,129 @@ mod tests {
         };
         let (result, _) = run(&disk, &image, &fresh, &mut never);
         assert!(matches!(result, Err(Error::NotNew(_))), "{result:?}");
+    }
+
+    #[test]
+    fn a_strict_resume_reads_only_what_is_left() {
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("disk.img");
+        let disk = Arc::new(MemoryDisk::new(100, 512, None));
+        disk.fault(
+            60,
+            Fault::Fail {
+                code: 0x8000,
+                times: 4,
+            },
+        );
+        interrupted(&disk, &image, Some("miles"));
+        let map = Map::load(&Paths::new(&image).map).unwrap();
+        let captured: Vec<u32> = map
+            .with_state(State::Captured)
+            .flat_map(|(start, end)| start..end)
+            .collect();
+        let prints: Vec<u32> = map.fingerprint.iter().map(|p| p.unit).collect();
+        let before = disk.reads().len();
+
+        let (result, events) = run_named(&disk, &image, &strict(), Some("miles"));
+        let summary = result.unwrap();
+        assert!(summary.complete, "{:?}", summary.counts);
+        assert_eq!(fs::read(&image).unwrap(), disk.image());
+        assert!(matches!(events[0], Event::Started { resumed: true, .. }));
+        // The fingerprint is checked, the rest read once, and the unit
+        // that failed reread by the recovery pass.
+        let again = disk.reads()[before..].to_vec();
+        for unit in &again {
+            assert!(
+                !captured.contains(unit) || prints.contains(unit),
+                "captured unit {unit} was read again"
+            );
+        }
+        assert!(again.iter().filter(|&&u| u == 60).count() >= 2);
+    }
+
+    #[test]
+    fn a_strict_resume_changes_nothing_it_cannot_verify() {
+        let named = || Arc::new(MemoryDisk::new(100, 512, None));
+        let failing = || {
+            let disk = named();
+            disk.fault(
+                0,
+                Fault::Fail {
+                    code: 0x8000,
+                    times: 1000,
+                },
+            );
+            disk
+        };
+        type Case = (
+            &'static str,
+            Option<&'static str>,
+            Arc<MemoryDisk>,
+            Option<&'static str>,
+        );
+        let cases: Vec<Case> = vec![
+            ("another machine", Some("miles"), named(), Some("julian")),
+            ("a server without a name", Some("miles"), named(), None),
+            ("a map without the machine", None, named(), Some("miles")),
+            (
+                "another disk",
+                Some("miles"),
+                Arc::new(MemoryDisk::new(100, 512, None).with_seed(1000)),
+                Some("miles"),
+            ),
+            (
+                "an unreadable fingerprint",
+                Some("miles"),
+                failing(),
+                Some("miles"),
+            ),
+            (
+                "other volumes",
+                Some("miles"),
+                Arc::new(MemoryDisk::new(100, 512, None).with_volumes(Volumes::new(&[7]))),
+                Some("miles"),
+            ),
+        ];
+        for (what, imaged_by, disk, resumed_by) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let image = tmp.path().join("disk.img");
+            let first = Arc::new(MemoryDisk::new(100, 512, None).with_volumes(Volumes::new(&[5])));
+            let first = if what == "other volumes" {
+                first
+            } else {
+                named()
+            };
+            interrupted(&first, &image, imaged_by);
+            // A stale manifest and a reread log beside it, and an image
+            // shorter than the disk: none may change.
+            let paths = Paths::new(&image);
+            fs::write(&paths.manifest, b"{\"status\": \"complete\"}").unwrap();
+            fs::write(&paths.reads, b"").unwrap();
+            let len = fs::metadata(&image).unwrap().len();
+            OpenOptions::new()
+                .write(true)
+                .open(&image)
+                .unwrap()
+                .set_len(len / 2)
+                .unwrap();
+            let before = snapshot(&image);
+            let (result, _) = run_named(&disk, &image, &strict(), resumed_by);
+            assert!(
+                matches!(result, Err(Error::Unverified(_))),
+                "{what}: {result:?}"
+            );
+            assert_eq!(snapshot(&image), before, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_strict_resume_needs_a_map() {
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("disk.img");
+        let disk = Arc::new(MemoryDisk::new(10, 512, None));
+        let (result, _) = run_named(&disk, &image, &strict(), Some("miles"));
+        assert!(matches!(result, Err(Error::NotResumable(_))), "{result:?}");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
     }
 
     #[test]
