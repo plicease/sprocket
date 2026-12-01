@@ -840,7 +840,9 @@ impl<W: Write> ProgressLine<W> {
     fn draw(&mut self, counts: &map::Counts) {
         let text = Self::text(counts);
         if self.drawn.as_deref() != Some(text.as_str()) {
-            let _ = write!(self.out, "\r{text}");
+            // Spaces over whatever is left of a longer line drawn before.
+            let width = self.drawn.as_ref().map_or(0, |drawn| drawn.len());
+            let _ = write!(self.out, "\r{text:<width$}");
             let _ = self.out.flush();
             self.drawn = Some(text);
         }
@@ -1389,6 +1391,18 @@ mod tests {
         progress.update(&counts(998, 2, 0), start);
         progress.finish(Some(&counts(999, 1, 0)));
         assert_eq!(shown(&progress), "\r999/1000 units (99%), 0 failed\n");
+    }
+
+    #[test]
+    fn a_shorter_line_covers_the_longer_one() {
+        let (mut progress, start) = progress_line();
+        progress.update(&counts(90, 0, 10), start + Duration::from_secs(1));
+        progress.update(&counts(91, 0, 9), start + Duration::from_secs(2));
+        progress.finish(Some(&counts(91, 0, 9)));
+        assert_eq!(
+            shown(&progress),
+            "\r90/100 units (90%), 10 failed\r91/100 units (91%), 9 failed \n"
+        );
     }
 
     #[test]
