@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use super::session::ErrorClass;
-use super::storage::{CHS, Descriptor, DiskKind, Geometry, LINEAR, Unit};
+use super::storage::{
+    CHS, Descriptor, DiskKind, Geometry, LINEAR, Unit, scan_volumes, volumes_meta,
+};
 
 /// A device a responder can read, one unit at a time.
 pub trait Disk: Send + Sync + fmt::Debug {
@@ -100,6 +102,16 @@ impl ImageDisk {
 
 impl Disk for ImageDisk {
     fn describe(&self) -> Descriptor {
+        // The volumes, as a DOS client reports them, read afresh as the
+        // client would for a disk that may have been changed.
+        let mut read = |unit: u32| match self.read(unit, 0) {
+            Unit::Read { data, .. } => Some(data),
+            Unit::Failed { .. } => None,
+        };
+        let meta = scan_volumes(self.kind == DiskKind::Removable, &mut read)
+            .map(|volumes| volumes_meta(&volumes))
+            .into_iter()
+            .collect();
         Descriptor {
             device: 0,
             kind: self.kind,
@@ -107,7 +119,7 @@ impl Disk for ImageDisk {
             unit_size: 512,
             unit_count: self.units,
             geometry: self.geometry,
-            meta: Vec::new(),
+            meta,
             label: self.label.clone(),
         }
     }
@@ -157,6 +169,8 @@ pub(crate) mod memory {
         Data(u32),
     }
 
+    use super::super::storage::Volumes;
+
     /// A disk in memory whose unit `n` holds `n` stamped into every 4
     /// bytes, so that misplaced units show.
     #[derive(Debug)]
@@ -170,6 +184,8 @@ pub(crate) mod memory {
         pub seed: u32,
         /// The drive's geometry, reported in `meta` as a DOS client does.
         pub drive: Option<Geometry>,
+        /// Volumes, reported in `meta` as a DOS client does.
+        pub volumes: Option<Volumes>,
         faults: Mutex<HashMap<u32, Fault>>,
         /// Every unit read, in order, including failed attempts.
         pub reads: Mutex<Vec<u32>>,
@@ -185,6 +201,7 @@ pub(crate) mod memory {
                 linear: true,
                 seed: 0,
                 drive: None,
+                volumes: None,
                 faults: Mutex::new(HashMap::new()),
                 reads: Mutex::new(Vec::new()),
                 flaky_reads: Mutex::new(0),
@@ -198,6 +215,11 @@ pub(crate) mod memory {
 
         pub fn with_drive(mut self, drive: Geometry) -> Self {
             self.drive = Some(drive);
+            self
+        }
+
+        pub fn with_volumes(mut self, volumes: Volumes) -> Self {
+            self.volumes = Some(volumes);
             self
         }
 
@@ -256,6 +278,9 @@ pub(crate) mod memory {
                     if let Some(g) = self.drive {
                         let c = g.cylinders.to_le_bytes();
                         meta.push((META_DRIVE_GEOMETRY, vec![c[0], c[1], g.heads, g.sectors]));
+                    }
+                    if let Some(volumes) = &self.volumes {
+                        meta.push(volumes_meta(volumes));
                     }
                     meta
                 },
@@ -329,6 +354,7 @@ pub(crate) mod memory {
 
 #[cfg(test)]
 mod tests {
+    use super::super::storage::Volumes;
     use super::memory::Fault;
     use super::*;
 
@@ -345,6 +371,8 @@ mod tests {
         assert_eq!(d.geometry.unwrap().sectors, 9);
         assert_eq!(d.label, "disk.img 360K");
         assert!(d.chs());
+        // Sector 0 is no boot sector: one volume, without a serial.
+        assert_eq!(d.volumes(), Some(Volumes::new(&[0])));
         assert_eq!(
             disk.read(3, 0),
             Unit::Read {
@@ -352,6 +380,27 @@ mod tests {
                 data: vec![3; 512]
             }
         );
+    }
+
+    #[test]
+    fn images_report_their_volumes() {
+        use super::super::storage::tests::{boot_sector, mbr};
+        let tmp = tempfile::tempdir().unwrap();
+        let floppy = tmp.path().join("a.img");
+        let mut data = vec![0; 1_474_560];
+        data[..512].copy_from_slice(&boot_sector(0x1A2B_3C4D));
+        std::fs::write(&floppy, &data).unwrap();
+        let d = ImageDisk::open(&floppy, None).unwrap().describe();
+        assert_eq!(d.volumes(), Some(Volumes::new(&[0x1A2B_3C4D])));
+
+        let hard = tmp.path().join("c.img");
+        let mut data = vec![0; 512 * 200];
+        data[..512].copy_from_slice(&mbr(&[(0x06, 63), (0x06, 130)]));
+        data[63 * 512..64 * 512].copy_from_slice(&boot_sector(5));
+        data[130 * 512..131 * 512].copy_from_slice(&boot_sector(6));
+        std::fs::write(&hard, &data).unwrap();
+        let d = ImageDisk::open(&hard, None).unwrap().describe();
+        assert_eq!(d.volumes(), Some(Volumes::new(&[5, 6])));
     }
 
     #[test]

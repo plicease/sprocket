@@ -119,6 +119,82 @@ pub struct Source {
     pub bios_drive: Option<u8>,
     pub client_platform: String,
     pub client_version: String,
+    /// Who the server said it was.
+    #[serde(default, skip_serializing_if = "Host::unrecorded")]
+    pub host: Host,
+    /// The volume serial numbers the client found on the disk, as DOS
+    /// shows them (`1A2B-3C4D`), `null` for a volume without one; absent
+    /// when the client did not report them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volumes: Option<Vec<Option<String>>>,
+    /// The disk has an extended partition, whose logical drives are not in
+    /// `volumes`: its layout is not fully known.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub extended_partition: bool,
+}
+
+/// The machine's identity as the server advertised it in `HELLO_REPLY`,
+/// kept apart from any name the operator typed for the file name
+/// ([`Naming`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "identity", rename_all = "lowercase")]
+pub enum Host {
+    /// Not recorded: the map was written before hosts were.
+    #[default]
+    Unrecorded,
+    /// The server advertised no name, so who it is is unknown.
+    Unknown,
+    /// The server advertised this name.
+    Advertised { name: String },
+}
+
+impl Host {
+    pub fn from_name(name: Option<&str>) -> Self {
+        match name {
+            Some(name) => Host::Advertised {
+                name: name.to_string(),
+            },
+            None => Host::Unknown,
+        }
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Host::Advertised { name } => Some(name),
+            _ => None,
+        }
+    }
+
+    fn unrecorded(&self) -> bool {
+        *self == Host::Unrecorded
+    }
+}
+
+/// Where a part of an image's name came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Origin {
+    /// Reported by the server: its advertised name, or a volume's serial.
+    Advertised,
+    /// Typed by the operator.
+    Operator,
+}
+
+/// How `sprocket image --ask` named the image: the parts of the file name,
+/// and where each came from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Naming {
+    pub machine: String,
+    pub machine_from: Origin,
+    /// The disk's format or capacity, such as `1440k`, `80x2x21` or `80mb`.
+    pub format: String,
+    /// The volume serial number, as DOS shows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial_from: Option<Origin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,6 +246,9 @@ pub struct Map {
     /// be verified as the same disk, with the reason.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub confirmations: Vec<String>,
+    /// How the image was named, when `sprocket image --ask` named it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub naming: Option<Naming>,
     ranges: Vec<Range>,
 }
 
@@ -203,6 +282,7 @@ impl Map {
             started: 0,
             fingerprint: Vec::new(),
             confirmations: Vec::new(),
+            naming: None,
             ranges: if units == 0 {
                 Vec::new()
             } else {
@@ -432,6 +512,9 @@ mod tests {
             bios_drive: Some(0x80),
             client_platform: "DOS on x86".to_string(),
             client_version: "0.3.0".to_string(),
+            host: Host::Unrecorded,
+            volumes: None,
+            extended_partition: false,
         }
     }
 
@@ -532,6 +615,43 @@ mod tests {
             Map::load(&tmp.path().join("none")),
             Err(LoadError::Io(_))
         ));
+    }
+
+    #[test]
+    fn identity_and_naming_are_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("disk.img.map");
+        let mut map = Map::new(source(10), Mode::Raw);
+        map.save(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        // Nothing recorded: nothing written, as by earlier versions.
+        assert!(!text.contains("host") && !text.contains("naming"));
+
+        map.source.host = Host::from_name(Some("miles"));
+        map.source.volumes = Some(vec![Some("1A2B-3C4D".to_string()), None]);
+        map.source.extended_partition = true;
+        map.naming = Some(Naming {
+            machine: "miles".to_string(),
+            machine_from: Origin::Advertised,
+            format: "80mb".to_string(),
+            serial: None,
+            serial_from: None,
+            description: Some("games".to_string()),
+        });
+        map.save(&path).unwrap();
+        assert_eq!(Map::load(&path).unwrap(), map);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains(r#""host":{"identity":"advertised","name":"miles"}"#));
+        assert!(text.contains(r#""volumes":["1A2B-3C4D",null],"extended_partition":true"#));
+        assert!(text.contains(r#""machine_from":"advertised""#));
+
+        // A server that names nothing is unknown, not unrecorded.
+        map.source.host = Host::from_name(None);
+        map.save(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains(r#""host":{"identity":"unknown"}"#));
+        assert_eq!(Map::load(&path).unwrap().source.host, Host::Unknown);
+        assert_eq!(Host::Unknown.name(), None);
     }
 
     #[test]

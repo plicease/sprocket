@@ -23,7 +23,7 @@ The file has a section for each command, named after it: `[send]`, `[serve]`, `[
 
 | Kind | Options | TOML |
 | --- | --- | --- |
-| Text | `port` | `port = "/dev/ttyS0"` |
+| Text | `port`, `name` | `port = "/dev/ttyS0"` |
 | Numbers | `baud`, `wait`, `idle`, `pings`, `retries`, `max_units`, `recover`, `device` | `baud = 38400` |
 | Paths | `root`, `trace`, `output`, `file` | `root = "/srv/sprocket"` |
 | Choices | `mode`, `editing`, `protocol` | `mode = "terminal"`, `editing = "off"`, `protocol = "xmodem-1k"` |
@@ -41,7 +41,7 @@ Relative paths are taken relative to the working directory, as on the command li
 For each option, the first of these that gives it wins:
 
 1. the command line;
-2. the environment: `SPROCKET_PORT` for `port`, and `SPROCKET_BAUD` for `baud`;
+2. the environment: `SPROCKET_PORT` for `port`, `SPROCKET_BAUD` for `baud`, and `SPROCKET_NAME` for `serve`'s `name`;
 3. the command's section of the `--config` file;
 4. the built-in default.
 
@@ -51,7 +51,7 @@ A variable that is set but empty, such as `SPROCKET_PORT=`, is an error, not a w
 
 ### Required options and arguments
 
-A value the command needs can come from either place: `serve` needs `root` (`--root`), `send` needs `file` (the `FILE` argument), and `image` needs `device` and `output` unless it is listing. If both leave it out, the command stops with an error naming both places, and exits with status 2, as for any command-line error.
+A value the command needs can come from either place: `serve` needs `root` (`--root`), `send` needs `file` (the `FILE` argument), and `image` needs `device` and `output` unless it is listing or asking (`--ask`). If both leave it out, the command stops with an error naming both places, and exits with status 2, as for any command-line error.
 
 ### Options that cannot be combined
 
@@ -59,6 +59,8 @@ The checks that apply on the command line apply to the file as well, and to opti
 
 - `serve`: `writable` and `disk` need native mode, wherever `mode`, `writable` and `disk` came from.
 - `image`: `geometry` and `format` cannot both be in the file. Either one on the command line replaces both of the file's, so `--format 720` overrides `geometry = "80/2/18"`.
+- `serve`: `name` needs native mode.
+- `image`: with `--ask`, the file's `list`, `output` and `yes` are ignored, as the image is named and confirmed interactively; the file's `device` is where the choice of disk starts, and its `port` and `baud` are where those choices start. Only options given on the command line are used without asking.
 - `image`: `list = true` cannot be in the file alongside `device` or `output`. `--list` on the command line ignores the file's `device` and `output`, so a file set up for imaging can still list disks; `--device` or `--output` on the command line ignores the file's `list`.
 
 ### Errors

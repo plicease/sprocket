@@ -2,7 +2,8 @@
 /*
  * SPROCKET: the native protocol on DOS.
  *
- * SPROCKET SERVER [port [baud [dir]]] [/W] [/D] [/1] answers clients over
+ * SPROCKET SERVER [port [baud [dir]]] [/W] [/D] [/1] [/NAME:name] answers
+ * clients over
  * a serial port, one session after another, until the user presses Esc
  * (or, with /1, until the first client closes its session). With a
  * directory it serves that tree (read-only unless /W); with /D it offers
@@ -14,7 +15,8 @@
  *
  * The port defaults to SPROCKET_PORT from the environment, or port_default
  * (COM1 on DOS) if that is not set; the baud rate to SPROCKET_BAUD, or
- * 9600.
+ * 9600. The server advertises the machine's name from /NAME:, or else
+ * SPROCKET_NAME, to the host (HELLO_REPLY), which names images by it.
  *
  * Screen output happens only before a response is sent, never between
  * sending a response and reading the next request: printing scrolls the
@@ -63,14 +65,14 @@ static void usage(void)
     printf("SPROCKET %s: native file transfer over a serial line.\n\n", VERSION);
     printf("  SPROCKET CLIENT [port [baud]]\n");
     printf("      Call a server on port and copy files to and from it.\n");
-    printf("  SPROCKET SERVER [port [baud [dir]]] [/W] [/D] [/1]\n");
+    printf("  SPROCKET SERVER [port [baud [dir]]] [/W] [/D] [/1] [/NAME:name]\n");
     printf("      Answer clients on port until Esc is pressed. With dir, serve\n");
     printf("      its files; /W also lets clients write them. /D offers the\n");
     printf("      disks to image (read-only). /1 exits when the first client\n");
-    printf("      closes its session.\n\n");
+    printf("      closes its session. /NAME: tells clients this machine's name.\n\n");
     printf("The port defaults to SPROCKET_PORT if set, else %s, and baud to\n",
            port_default);
-    printf("SPROCKET_BAUD if set, else 9600.\n");
+    printf("SPROCKET_BAUD if set, else 9600. The name defaults to SPROCKET_NAME.\n");
 }
 
 /* The port when none is given: SPROCKET_PORT, or port_default. */
@@ -87,6 +89,38 @@ static long default_baud(void)
     const char *env = getenv("SPROCKET_BAUD");
 
     return env != NULL && *env != '\0' ? strtol(env, NULL, 10) : 9600L;
+}
+
+/* The machine's name when /NAME: is not given: SPROCKET_NAME, if set. */
+static const char *default_name(void)
+{
+    const char *env = getenv("SPROCKET_NAME");
+
+    return env != NULL && *env != '\0' ? env : NULL;
+}
+
+/* A name to advertise: 1 to PROTO_NAME_MAX printable ASCII characters. */
+static int valid_name(const char *name)
+{
+    const char *p;
+
+    for (p = name; *p; p++) {
+        if (*p < 0x20 || *p > 0x7E) {
+            return 0;
+        }
+    }
+    return p != name && p - name <= PROTO_NAME_MAX;
+}
+
+/* arg starts with prefix, ignoring ASCII case; prefix is in upper case. */
+static int has_prefix(const char *arg, const char *prefix)
+{
+    for (; *prefix; arg++, prefix++) {
+        if ((*arg >= 'a' && *arg <= 'z' ? *arg - ('a' - 'A') : *arg) != *prefix) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 /* arg is option, ignoring ASCII case; option is in upper case. */
@@ -126,6 +160,7 @@ static int server(int argc, char **argv)
     const char *name;
     long baud;
     const char *dir;
+    const char *machine = NULL;
     int writable = 0;
     int once = 0;
     int count = 0;
@@ -152,6 +187,8 @@ static int server(int argc, char **argv)
             once = 1;
         } else if (is_option(argv[i], "/D")) {
             serve_disks = 1;
+        } else if (has_prefix(argv[i], "/NAME:")) {
+            machine = argv[i] + 6;
         } else if (argv[i][0] == '/' && argv[i][1] != '\0' && argv[i][2] == '\0') {
             usage();
             return 1;
@@ -165,6 +202,14 @@ static int server(int argc, char **argv)
     name = args[0] != NULL ? args[0] : default_port();
     baud = args[1] != NULL ? strtol(args[1], NULL, 10) : default_baud();
     dir = args[2];
+    if (machine == NULL) {
+        machine = default_name();
+    }
+    if (machine != NULL && !valid_name(machine)) {
+        printf("Not a usable name (1 to %d printable characters): %s\n", PROTO_NAME_MAX,
+               machine);
+        return 1;
+    }
     if (writable && dir == NULL) {
         printf("/W needs a directory to serve.\n");
         return 1;
@@ -184,6 +229,7 @@ static int server(int argc, char **argv)
     cl.platform = PLATFORM_DOS;
     cl.version = VERSION;
     client_init(&cl, resp_buf);
+    cl.name = machine;
     if (dir != NULL) {
         tree_init(dir, writable);
         serve_tree = 1;
@@ -202,6 +248,9 @@ static int server(int argc, char **argv)
 
     printf("SPROCKET %s, protocol %d.%d, on %s at %ld 8N1.\n", VERSION,
            PROTO_MAJOR, cl.minor, name, baud);
+    if (machine != NULL) {
+        printf("This machine is %s.\n", machine);
+    }
     if (dir != NULL) {
         printf("Serving %s%s.\n", dir, writable ? ", writable" : ", read-only");
     }

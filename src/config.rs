@@ -59,6 +59,7 @@ struct Serve {
     root: Option<PathBuf>,
     writable: Option<bool>,
     disk: Option<Vec<PathBuf>>,
+    name: Option<String>,
     idle: Option<u64>,
     wait: Option<u64>,
     #[serde(default, deserialize_with = "value_enum")]
@@ -194,6 +195,7 @@ fn serve(l: &Layer, a: &mut ServeArgs, c: Serve) {
     l.set("writable", &mut a.writable, c.writable);
     // --disk on the command line replaces the file's list.
     l.set("disk", &mut a.disk, c.disk);
+    l.set_opt("name", &mut a.name, c.name);
     l.set("idle", &mut a.idle, c.idle);
     l.set("wait", &mut a.wait, c.wait);
     l.set("editing", &mut a.editing, c.editing);
@@ -223,8 +225,16 @@ fn image(l: &Layer, a: &mut ImageArgs, c: Image) {
     l.set("retries", &mut a.retries, c.retries);
     l.set("max_units", &mut a.max_units, c.max_units);
     l.set("recover", &mut a.recover, c.recover);
-    l.set("yes", &mut a.yes, c.yes);
     l.set_opt("trace", &mut a.trace, c.trace);
+
+    // --ask names the file itself and always asks, so it ignores the
+    // file's list, output and yes; the file's device is where its choice
+    // of disk starts.
+    if a.ask {
+        l.set_opt("device", &mut a.device, c.device);
+        return;
+    }
+    l.set("yes", &mut a.yes, c.yes);
 
     // geometry and format both say which geometry to image by: either on
     // the command line replaces the file's.
@@ -310,6 +320,10 @@ mod tests {
     /// Whether SPROCKET_PORT is set, so the port cannot be checked here.
     fn port_from_env() -> bool {
         std::env::var_os("SPROCKET_PORT").is_some()
+    }
+
+    fn name_from_env() -> bool {
+        std::env::var_os("SPROCKET_NAME").is_some()
     }
 
     fn clap_kind(e: &anyhow::Error) -> Option<ErrorKind> {
@@ -552,6 +566,36 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(clap_kind(&e), Some(ErrorKind::MissingRequiredArgument));
+    }
+
+    #[test]
+    fn ask_ignores_the_files_list_output_and_yes() {
+        let toml =
+            "[image]\nlist = true\noutput = \"a.img\"\nyes = true\ndevice = 2\nbaud = 38400\n";
+        // Not a valid file for other uses (list with output), but checked
+        // the same whatever the command line says.
+        assert!(with(toml, &["image", "--ask"]).is_err());
+        let toml = "[image]\noutput = \"a.img\"\nyes = true\ndevice = 2\nretries = 5\n";
+        let Command::Image(a) = with(toml, &["image", "--ask"]).unwrap().command else {
+            panic!()
+        };
+        assert!(a.ask && !a.list && !a.yes && a.output.is_none());
+        assert_eq!((a.device, a.retries), (Some(2), 5));
+        // Only the command line's device is used without asking.
+        assert!(!a.given.device);
+    }
+
+    #[test]
+    fn serve_name_from_config() {
+        let toml = "[serve]\nroot = \"r\"\nname = \"miles\"\n";
+        let Command::Serve(a) = with(toml, &["serve"]).unwrap().command else {
+            panic!()
+        };
+        assert!(name_from_env() || a.name.as_deref() == Some("miles"));
+        let Command::Serve(a) = with(toml, &["serve", "--name", "julian"]).unwrap().command else {
+            panic!()
+        };
+        assert_eq!(a.name.as_deref(), Some("julian"));
     }
 
     #[test]

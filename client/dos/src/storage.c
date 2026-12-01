@@ -23,12 +23,20 @@
 #define MODE_CHS 2
 #define META_BIOS_DRIVE 1
 #define META_DRIVE_GEOMETRY 2
+#define META_VOLUMES 3
 /* meta: the BIOS drive (tag, length, value) and the drive's geometry
- * (tag, length, cylinders u16, heads, sectors). */
+ * (tag, length, cylinders u16, heads, sectors); then, when known, the
+ * volumes (tag, length, flags, count, a serial u32 for each). */
 #define META_LEN (3 + 6)
+/* Volumes flag: an extended partition, whose drives are not listed. */
+#define VOLUMES_EXTENDED 0x01
+#define VOLUMES_MAX 4
+#define VOLUMES_UNKNOWN 0xFF
 
 static struct disk disks[DISK_MAX];
 static uint8_t disk_count;
+/* A sector for finding volumes. */
+static uint8_t sector[DISK_SECTOR];
 
 uint8_t storage_init(void)
 {
@@ -59,6 +67,97 @@ static uint32_t units(const struct disk *d)
     return (uint32_t)d->cylinders * d->heads * d->sectors;
 }
 
+static uint16_t get16(const uint8_t *p)
+{
+    return (uint16_t)(p[0] | (p[1] << 8));
+}
+
+static uint32_t get32(const uint8_t *p)
+{
+    return get16(p) | ((uint32_t)get16(p + 2) << 16);
+}
+
+/* The volume serial number in a FAT boot sector's extended BIOS parameter
+ * block (DOS 4 and later), or 0 if it has none. */
+static uint32_t boot_serial(const uint8_t *s)
+{
+    if (get16(s + 11) != DISK_SECTOR) {
+        return 0;
+    }
+    if (get16(s + 0x16) == 0) { /* FAT32: after the 32-bit fields */
+        return s[0x42] == 0x29 ? get32(s + 0x43) : 0;
+    }
+    return s[0x26] == 0x29 ? get32(s + 0x27) : 0;
+}
+
+/* Read linear sector unit of d into sector[], by its geometry. */
+static int read_linear(const struct disk *d, uint32_t unit)
+{
+    uint32_t track;
+
+    if (d->heads == 0 || d->sectors == 0 || unit >= units(d)) {
+        return 0;
+    }
+    track = unit / d->sectors;
+    return disk_read(d, (uint16_t)(track / d->heads), (uint8_t)(track % d->heads),
+                     (uint8_t)(unit % d->sectors + 1), 1, sector)
+           == DISK_OK;
+}
+
+/*
+ * The volumes on d, as for the host's scan_volumes (src/native/storage.rs):
+ * a floppy is one volume; a hard disk has one per primary partition in its
+ * master boot record. An extended partition is not followed and is no
+ * volume: it sets VOLUMES_EXTENDED in *flags. Fills serials (0 for a
+ * volume without one) and returns how many, or VOLUMES_UNKNOWN if sector
+ * 0 cannot be read.
+ */
+static uint8_t find_volumes(const struct disk *d, uint32_t *serials, uint8_t *flags)
+{
+    uint32_t start[VOLUMES_MAX];
+    const uint8_t *e;
+    uint8_t n = 0;
+    uint8_t i;
+    int table = 1;
+
+    *flags = 0;
+    if (!read_linear(d, 0)) {
+        return VOLUMES_UNKNOWN;
+    }
+    if (d->removable) {
+        serials[0] = boot_serial(sector);
+        return 1;
+    }
+    if (sector[510] != 0x55 || sector[511] != 0xAA) {
+        return 0;
+    }
+    for (i = 0; i < VOLUMES_MAX; i++) {
+        e = sector + 446 + 16 * i;
+        if (e[0] != 0 && e[0] != 0x80) {
+            table = 0;
+        }
+        if (e[4] == 0x05 || e[4] == 0x0F || e[4] == 0x85) {
+            *flags |= VOLUMES_EXTENDED;
+        } else if (e[4] != 0) {
+            start[n++] = get32(e + 8);
+        }
+    }
+    /* Not a partition table: a disk formatted as one volume. */
+    if (!table || (n == 0 && !*flags && (sector[0] == 0xEB || sector[0] == 0xE9)
+                   && get16(sector + 11) == DISK_SECTOR)) {
+        *flags = 0;
+        serials[0] = boot_serial(sector);
+        return 1;
+    }
+    for (i = 0; i < n; i++) {
+        serials[i] = 0;
+        if (start[i] != 0 && read_linear(d, start[i])) {
+            serials[i] = boot_serial(sector);
+        }
+    }
+    return n;
+}
+
 /* Fixed fields of a descriptor, after its length byte, through
  * first_sector. */
 #define DESC_FIXED 14
@@ -67,6 +166,11 @@ static int list_request(uint8_t *out, uint16_t limit, uint8_t *class)
 {
     uint16_t used = 1;
     uint8_t i;
+    uint8_t v;
+    uint8_t volumes;
+    uint8_t flags;
+    uint8_t meta;
+    uint32_t serials[VOLUMES_MAX];
     uint8_t *p;
     size_t label;
 
@@ -75,11 +179,14 @@ static int list_request(uint8_t *out, uint16_t limit, uint8_t *class)
     out[0] = disk_count;
     for (i = 0; i < disk_count; i++) {
         label = strlen(disks[i].label);
-        if (used + 1 + DESC_FIXED + 1 + META_LEN + 1 + label > limit) {
+        volumes = disks[i].cylinders ? find_volumes(&disks[i], serials, &flags)
+                                     : VOLUMES_UNKNOWN;
+        meta = (uint8_t)(META_LEN + (volumes == VOLUMES_UNKNOWN ? 0 : 4 + 4 * volumes));
+        if (used + 1 + DESC_FIXED + 1 + meta + 1 + label > limit) {
             return fail(class, ERR_INVALID_REQUEST);
         }
         p = out + used;
-        p[0] = (uint8_t)(DESC_FIXED + 1 + META_LEN + 1 + label);
+        p[0] = (uint8_t)(DESC_FIXED + 1 + meta + 1 + label);
         p[1] = i;
         p[2] = disks[i].removable ? KIND_REMOVABLE : KIND_FIXED;
         p[3] = disks[i].cylinders ? ADDR_CHS : 0;
@@ -89,7 +196,7 @@ static int list_request(uint8_t *out, uint16_t limit, uint8_t *class)
         p[12] = disks[i].heads;
         p[13] = disks[i].sectors;
         p[14] = 1;
-        p[15] = META_LEN;
+        p[15] = meta;
         p[16] = META_BIOS_DRIVE;
         p[17] = 1;
         p[18] = disks[i].bios;
@@ -98,9 +205,20 @@ static int list_request(uint8_t *out, uint16_t limit, uint8_t *class)
         put16(p + 21, disks[i].max_cylinders);
         p[23] = disks[i].max_heads;
         p[24] = disks[i].max_sectors;
-        p[25] = (uint8_t)label;
-        memcpy(p + 26, disks[i].label, label);
-        used = (uint16_t)(used + 1 + p[0]);
+        p += 25;
+        if (volumes != VOLUMES_UNKNOWN) {
+            p[0] = META_VOLUMES;
+            p[1] = (uint8_t)(2 + 4 * volumes);
+            p[2] = flags;
+            p[3] = volumes;
+            for (v = 0; v < volumes; v++) {
+                put32(p + 4 + 4 * v, serials[v]);
+            }
+            p += 4 + 4 * volumes;
+        }
+        p[0] = (uint8_t)label;
+        memcpy(p + 1, disks[i].label, label);
+        used = (uint16_t)(used + 1 + out[used]);
     }
     return used;
 }

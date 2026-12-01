@@ -51,6 +51,11 @@ pub struct Options {
     /// floppy is probed and can be wrong. It must fit within the drive's
     /// geometry. A resumed image keeps the geometry it was started with.
     pub geometry: Option<storage::Geometry>,
+    /// How the image was named, recorded in a new image's map and
+    /// manifest; a resumed image keeps its own.
+    pub naming: Option<map::Naming>,
+    /// Only start a new image: refuse to resume one that has a map.
+    pub new_only: bool,
     /// Sync the image and save the map at least this often.
     pub sync_every: Duration,
     /// Times in a row to restart the link after a request gets no
@@ -71,6 +76,8 @@ impl Default for Options {
             max_units: 0,
             recover: 0,
             geometry: None,
+            naming: None,
+            new_only: false,
             sync_every: Duration::from_secs(2),
             reconnects: 3,
             session: session::Options::default(),
@@ -90,6 +97,33 @@ pub struct Paths {
 }
 
 impl Paths {
+    /// Every file an image has or may have: these four, and the temporary
+    /// files the map and manifest are written to before being renamed.
+    pub fn all(&self) -> Vec<PathBuf> {
+        let temp = |p: &Path| {
+            let mut name = p.as_os_str().to_os_string();
+            name.push(".tmp");
+            PathBuf::from(name)
+        };
+        vec![
+            self.image.clone(),
+            self.map.clone(),
+            self.manifest.clone(),
+            self.reads.clone(),
+            temp(&self.map),
+            temp(&self.manifest),
+        ]
+    }
+
+    /// Those of [`Paths::all`] that exist, counting a symbolic link that
+    /// leads nowhere: a new image must not be written through one.
+    pub fn existing(&self) -> Vec<PathBuf> {
+        self.all()
+            .into_iter()
+            .filter(|p| p.symlink_metadata().is_ok())
+            .collect()
+    }
+
     /// `NAME.img`, `NAME.img.map`, `NAME.img.json` and `NAME.img.reads`.
     pub fn new(image: &Path) -> Self {
         let with = |ext: &str| {
@@ -172,6 +206,12 @@ pub enum Error {
     /// The image exists without a progress map, so it is not ours to
     /// change.
     ImageExists(PathBuf),
+    /// A new image was asked for, and this file of it already exists.
+    NotNew(PathBuf),
+    /// A file of a new image exists without the image and map it would
+    /// belong to (a manifest or reread log left behind), so it is not
+    /// ours to replace or add to.
+    Orphaned(PathBuf),
     /// The progress map is damaged, so nothing says which of the image's
     /// units are good; the image and map are left as they are.
     MapUnusable {
@@ -203,6 +243,17 @@ impl fmt::Display for Error {
             Error::ImageExists(path) => write!(
                 f,
                 "{} exists and has no progress map; refusing to overwrite it",
+                path.display()
+            ),
+            Error::NotNew(path) => write!(
+                f,
+                "{} already exists; refusing to treat it as a new image",
+                path.display()
+            ),
+            Error::Orphaned(path) => write!(
+                f,
+                "{} exists without the image and progress map it belongs to; refusing to \
+                 replace or add to it (move it aside to start a new image)",
                 path.display()
             ),
             Error::MapUnusable { map, why } => write!(
@@ -263,6 +314,11 @@ pub fn capture(
     events: &mut dyn FnMut(&Event),
 ) -> Result<Summary, Error> {
     let paths = Paths::new(image);
+    if options.new_only
+        && let Some(path) = paths.existing().into_iter().next()
+    {
+        return Err(Error::NotNew(path));
+    }
     let mut existing = existing_map(&paths)?;
     let mut capture: Option<Capture> = None;
     let mut previous_session = None;
@@ -322,10 +378,11 @@ fn existing_map(paths: &Paths) -> Result<Option<Map>, Error> {
     match Map::load(&paths.map) {
         Ok(map) => Ok(Some(map)),
         Err(LoadError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
-            if paths.image.exists() {
-                Err(Error::ImageExists(paths.image.clone()))
-            } else {
-                Ok(None)
+            // A new image: none of its files may exist yet.
+            match paths.existing().into_iter().next() {
+                None => Ok(None),
+                Some(path) if path == paths.image => Err(Error::ImageExists(path)),
+                Some(path) => Err(Error::Orphaned(path)),
             }
         }
         Err(LoadError::Io(e)) => Err(e.into()),
@@ -430,6 +487,14 @@ fn source_of(
         bios_drive: d.bios_drive(),
         client_platform: client.platform.to_string(),
         client_version: client.version.clone(),
+        host: map::Host::from_name(client.name.as_deref()),
+        volumes: reported.volumes().map(|v| {
+            v.serials
+                .into_iter()
+                .map(|s| (s != 0).then(|| storage::format_serial(s)))
+                .collect()
+        }),
+        extended_partition: reported.volumes().is_some_and(|v| v.extended),
     }
 }
 
@@ -545,6 +610,7 @@ impl<'o> Capture<'o> {
                     .open(&paths.image)?;
                 let mut map = Map::new(source.clone(), Mode::Raw);
                 map.started = manifest::seconds(SystemTime::now());
+                map.naming = options.naming.clone();
                 (map, image, false)
             }
         };
@@ -1074,12 +1140,22 @@ mod tests {
     use crate::native::disk::memory::Fault;
     use crate::native::disk::{Disk, MemoryDisk};
     use crate::native::server;
-    use crate::native::storage::Geometry;
+    use crate::native::storage::{Geometry, Volumes};
     use crate::transport::{MemoryTransport, memory_pair};
 
     /// A server offering `disk` on the far end of the returned transport,
     /// until the transport is dropped.
     fn serve(disk: Arc<MemoryDisk>, max_payload: usize) -> (MemoryTransport, JoinHandle<()>) {
+        serve_named(disk, max_payload, None)
+    }
+
+    /// As `serve`, advertising a machine name.
+    fn serve_named(
+        disk: Arc<MemoryDisk>,
+        max_payload: usize,
+        name: Option<&str>,
+    ) -> (MemoryTransport, JoinHandle<()>) {
+        let name = name.map(str::to_string);
         let (ours, mut theirs) = memory_pair();
         let handle = thread::spawn(move || {
             let tmp = tempfile::tempdir().unwrap();
@@ -1087,6 +1163,7 @@ mod tests {
             let options = server::Options {
                 max_payload,
                 disks: vec![disk as Arc<dyn Disk>],
+                name,
                 ..server::Options::default()
             };
             let _ = server::run(&mut theirs, &root, &options, &mut |_| {});
@@ -1165,6 +1242,64 @@ mod tests {
         assert_eq!(json["status"], "complete");
         assert_eq!(json["sha256"], manifest::sha256(&disk.image()));
         assert_eq!(json["source"]["bios_drive"], 0x80);
+    }
+
+    #[test]
+    fn identity_and_naming_are_recorded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("miles-disc-80mb-games.img");
+        let disk = Arc::new(MemoryDisk::new(50, 512, None).with_volumes(Volumes {
+            serials: vec![0x1A2B_3C4D, 0],
+            extended: true,
+        }));
+        let naming = map::Naming {
+            machine: "miles".to_string(),
+            machine_from: map::Origin::Advertised,
+            format: "80mb".to_string(),
+            serial: None,
+            serial_from: None,
+            description: Some("games".to_string()),
+        };
+        let fresh = Options {
+            naming: Some(naming.clone()),
+            new_only: true,
+            ..options()
+        };
+        let (mut link, server) = serve_named(disk.clone(), 4090, Some("miles"));
+        let summary = capture(&mut link, &image, &fresh, &mut never, &mut |_| {}).unwrap();
+        drop(link);
+        server.join().unwrap();
+        let map = Map::load(&summary.paths.map).unwrap();
+        assert_eq!(map.source.host, map::Host::from_name(Some("miles")));
+        assert_eq!(
+            map.source.volumes,
+            Some(vec![Some("1A2B-3C4D".to_string()), None])
+        );
+        assert!(map.source.extended_partition);
+        assert_eq!(map.naming.as_ref(), Some(&naming));
+        let json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&summary.paths.manifest).unwrap()).unwrap();
+        assert_eq!(json["source"]["host"]["identity"], "advertised");
+        assert_eq!(json["source"]["host"]["name"], "miles");
+        assert_eq!(json["source"]["volumes"][0], "1A2B-3C4D");
+        assert_eq!(json["source"]["extended_partition"], true);
+        assert_eq!(json["naming"]["description"], "games");
+        assert_eq!(json["naming"]["machine_from"], "advertised");
+
+        // Asked for a new image, an existing one is neither resumed nor
+        // overwritten, map or no map.
+        let (result, _) = run(&disk, &image, &fresh, &mut never);
+        assert!(matches!(result, Err(Error::NotNew(_))), "{result:?}");
+        fs::remove_file(&summary.paths.map).unwrap();
+        let (result, _) = run(&disk, &image, &fresh, &mut never);
+        assert!(matches!(result, Err(Error::NotNew(_))), "{result:?}");
+
+        // A server without a name is recorded as unknown.
+        let other = tmp.path().join("other.img");
+        let (result, _) = run(&disk, &other, &options(), &mut never);
+        let map = Map::load(&result.unwrap().paths.map).unwrap();
+        assert_eq!(map.source.host, map::Host::Unknown);
+        assert_eq!(map.naming, None);
     }
 
     #[test]
@@ -1355,6 +1490,85 @@ mod tests {
         assert!(matches!(result, Err(Error::ImageExists(_))));
         assert_eq!(fs::read(&image).unwrap(), b"precious");
         assert!(disk.reads().is_empty());
+    }
+
+    #[test]
+    fn a_new_image_never_reuses_files_left_behind() {
+        let disk = Arc::new(MemoryDisk::new(10, 512, None));
+        let fresh = Options {
+            new_only: true,
+            ..options()
+        };
+        let suffixes = ["", ".map", ".json", ".reads", ".map.tmp", ".json.tmp"];
+        for suffix in suffixes {
+            let tmp = tempfile::tempdir().unwrap();
+            let image = tmp.path().join("disk.img");
+            let left = tmp.path().join(format!("disk.img{suffix}"));
+            fs::write(&left, b"precious").unwrap();
+            for options in [&fresh, &options()] {
+                let (result, _) = run(&disk, &image, options, &mut never);
+                let ok = match (suffix, options.new_only, &result) {
+                    (_, true, Err(Error::NotNew(p))) => *p == left,
+                    ("", false, Err(Error::ImageExists(p))) => *p == left,
+                    // A map that is not a map is refused as before.
+                    (".map", false, Err(Error::MapUnusable { .. })) => true,
+                    (_, false, Err(Error::Orphaned(p))) => *p == left,
+                    _ => false,
+                };
+                assert!(ok, "{suffix} new_only={}: {result:?}", options.new_only);
+                // Nothing was written, replaced or appended.
+                assert_eq!(fs::read(&left).unwrap(), b"precious");
+                let names = fs::read_dir(tmp.path()).unwrap().count();
+                assert_eq!(names, 1, "{suffix}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_image_is_not_written_through_a_dangling_link() {
+        let disk = Arc::new(MemoryDisk::new(10, 512, None));
+        for suffix in ["", ".map", ".json", ".reads"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let image = tmp.path().join("disk.img");
+            let target = tmp.path().join("elsewhere");
+            let link = tmp.path().join(format!("disk.img{suffix}"));
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            for new_only in [true, false] {
+                let options = Options {
+                    new_only,
+                    ..options()
+                };
+                let (result, _) = run(&disk, &image, &options, &mut never);
+                assert!(result.is_err(), "{suffix} new_only={new_only}");
+                assert!(!target.exists(), "{suffix} new_only={new_only}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_explicit_resume_still_resumes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("disk.img");
+        let disk = Arc::new(MemoryDisk::new(100, 512, None));
+        let crashing = Options {
+            halt_after: Some(3),
+            ..options()
+        };
+        assert!(run(&disk, &image, &crashing, &mut never).0.is_err());
+        // Its own manifest and reread log beside it are no obstacle.
+        fs::write(tmp.path().join("disk.img.json"), b"{}").unwrap();
+        fs::write(tmp.path().join("disk.img.reads"), b"").unwrap();
+        let (result, _) = run(&disk, &image, &options(), &mut never);
+        assert!(result.unwrap().complete);
+        assert_eq!(fs::read(&image).unwrap(), disk.image());
+        // But --ask never resumes it.
+        let fresh = Options {
+            new_only: true,
+            ..options()
+        };
+        let (result, _) = run(&disk, &image, &fresh, &mut never);
+        assert!(matches!(result, Err(Error::NotNew(_))), "{result:?}");
     }
 
     #[test]

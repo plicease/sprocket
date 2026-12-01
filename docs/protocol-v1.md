@@ -4,6 +4,8 @@
 
 **Minor version 1** (directory trees, reading files, and either machine as requester) is [protocol v1.1](protocol-v1.1.md), ratified on 2026-10-23.
 
+**Additions under the extension rules (2026-12-01):** an optional trailing machine `name` in `HELLO_REPLY` ([section 3](#hello_reply-client--host-0x81)) and storage meta tag 3, the volumes on a disk ([section 6](#meta-tag-3-volumes)). Both are safe for peers that do not know them, so neither changes the version.
+
 **Revised after the first review:** duplicate handling now distinguishes requests in progress from completed ones and checks type and payload ([section 2](#duplicate-requests)); an interrupted `FILE_COMMIT` has a stated guarantee and recovery procedure ([section 5](#what-an-interrupted-commit-leaves-behind)); the session ID is 16 bits with stated limits on its uniqueness; host timeouts are configurable, and exhausting retries while the client is busy has defined results ([section 2](#exhausted-retries-while-the-client-is-busy)); rereads of marginal media are allowed ([section 6](#rereads)); and minor-version extensions follow explicit rules ([section 3](#extension-rules)).
 
 ## Design premises
@@ -157,6 +159,10 @@ When the host gives up on a request, it knows only that **no matching response a
 | `platform` | u8 | 1 = DOS on x86; 2 = Apple II; others reserved. Descriptive only. |
 | `version_len` | u8 | length of `version`, at most 32 |
 | `version` | ASCII | client program version, e.g. `"0.1.0"` |
+| `name_len` | u8 | *Optional trailing field, added 2026-12-01.* Length of `name`, at most 32 |
+| `name` | ASCII | The machine's name, set by its operator (`SPROCKET_NAME` or `/NAME:` on DOS, `--name` on Linux), e.g. `"miles"`. Printable ASCII (`0x20`–`0x7E`); a receiver ignores leading and trailing spaces and treats a name with nothing else as none. Descriptive only. |
+
+The `name` field is a [trailing field](#extension-rules): a client without a name sends neither `name_len` nor `name`, so its reply is byte-for-byte what it was before the field existed, and a host that does not know the field ignores it. A host that knows it records the name with what it captures (for example as the identity of an imaged disk's machine), keeping it apart from any name the operator types; when it is absent, the machine's identity is unknown. Bytes after `name` belong to later additions and are ignored. The name is the operator's claim, not proof of identity.
 
 ### Compatibility rules
 
@@ -320,9 +326,21 @@ A count (u8), then one descriptor per device. Each descriptor starts with its ow
 | `sectors` | u8 | sectors per track |
 | `first_sector` | u8 | number of the first sector (1 for PC BIOS) |
 | `meta_len` | u8 | length of `meta`, at most 64 |
-| `meta` | bytes | platform metadata as TLV (`tag` u8, `len` u8, value). DOS: tag 1 = BIOS drive number; tag 2 = the drive's largest geometry (cylinders u16, heads u8, sectors u8), within which CHS reads are accepted even past the medium's (probed) geometry. Unknown tags are skipped. |
+| `meta` | bytes | platform metadata as TLV (`tag` u8, `len` u8, value). DOS: tag 1 = BIOS drive number; tag 2 = the drive's largest geometry (cylinders u16, heads u8, sectors u8), within which CHS reads are accepted even past the medium's (probed) geometry; tag 3 = volumes (below). Unknown tags are skipped. |
 | `label_len` | u8 | length of `label`, at most 64 |
 | `label` | ASCII | human-readable description, e.g. `"BIOS 00 (A:) 1.44M"` |
+
+#### Meta tag 3: volumes
+
+*Added 2026-12-01.* The volumes the client found on the device when it was listed, so that the host can tell disks apart by their volume serial numbers:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `flags` | u8 | bit 0: the disk has an extended partition, whose volumes are not listed; other bits 0 |
+| `count` | u8 | volumes found, at most 4 |
+| `serial` | u32 × `count` | each volume's serial number, in order; 0 for a volume without one |
+
+A DOS client reads sector 0. On a removable disk, that is the one volume's boot sector. On a fixed disk, it is the master boot record: each nonempty entry of its partition table that is a primary partition is a volume, whose serial comes from the boot sector at the partition's start. An extended partition (types `05h`, `0Fh`, `85h`) is not a volume and is not listed: it is a container that may hold any number of logical drives, which the client does not follow, so it sets bit 0 of `flags` instead. With that bit set, the list is only the primary partitions and the disk's layout is not fully known: `count` is not the number of volumes on the disk, and may be 0 (a lone extended partition). A fixed disk whose sector 0 is a boot sector rather than a partition table (its entries are not valid, or empty behind a jump instruction and a BIOS parameter block) is one volume. A boot sector's serial is the extended BIOS parameter block's volume ID (DOS 4 and later: signature `29h` at offset `26h`, serial at `27h`, or for FAT32 at `42h` and `43h`), and 0 without one. A partition's boot sector that cannot be read gives 0. The tag is absent when sector 0 cannot be read or the medium has no geometry, and from clients that predate it, so its absence means "not known", not "no volumes".
 
 ### `STORAGE_READ` request
 

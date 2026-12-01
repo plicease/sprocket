@@ -19,7 +19,9 @@ use std::time::Duration;
 use super::disk::Disk;
 use super::frame::{Decoder, Event as FrameEvent, Frame, MAX_PAYLOAD, MIN_PAYLOAD, crc16};
 use super::link::{ERROR, INTER_BYTE_TIMEOUT, RESPONSE};
-use super::session::{CLOSE, Capabilities, ErrorClass, Fields, HELLO, MAGIC, PING, Platform};
+use super::session::{
+    CLOSE, Capabilities, ErrorClass, Fields, HELLO, MAGIC, MAX_NAME_LEN, PING, Platform, valid_name,
+};
 use super::storage::{self, Address, ReadRequest};
 use super::tree::{self, Crc32, Entry};
 use crate::files::{Kind, Root};
@@ -36,6 +38,8 @@ pub struct Options {
     pub inter_byte: Duration,
     /// Disks offered for imaging, numbered from 0 in this order.
     pub disks: Vec<Arc<dyn Disk>>,
+    /// The machine's name, advertised at the end of `HELLO_REPLY`.
+    pub name: Option<String>,
 }
 
 impl Default for Options {
@@ -45,6 +49,7 @@ impl Default for Options {
             max_payload: MAX_PAYLOAD,
             inter_byte: INTER_BYTE_TIMEOUT,
             disks: Vec::new(),
+            name: None,
         }
     }
 }
@@ -307,6 +312,16 @@ impl<'a> Server<'a> {
         out.push(Platform::Linux.code());
         out.push(version.len() as u8);
         out.extend_from_slice(version.as_bytes());
+        if let Some(name) = self
+            .options
+            .name
+            .as_deref()
+            .and_then(|n| valid_name(n.as_bytes()))
+        {
+            let name = &name.as_bytes()[..name.len().min(MAX_NAME_LEN)];
+            out.push(name.len() as u8);
+            out.extend_from_slice(name);
+        }
         Ok(out)
     }
 
@@ -691,6 +706,22 @@ mod tests {
         });
         connect(tmp.path(), writable(), 1024, |s| {
             assert_eq!(s.writable(), (true, true));
+            assert_eq!(s.client().name, None);
+        });
+    }
+
+    #[test]
+    fn hello_names_the_machine() {
+        let tmp = tree();
+        let named = |name: &str| Options {
+            name: Some(name.to_string()),
+            ..Options::default()
+        };
+        connect(tmp.path(), named("miles"), 1024, |s| {
+            assert_eq!(s.client().name.as_deref(), Some("miles"));
+        });
+        connect(tmp.path(), named("  "), 1024, |s| {
+            assert_eq!(s.client().name, None);
         });
     }
 
