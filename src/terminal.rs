@@ -104,7 +104,7 @@ mod unix {
 mod windows {
     use super::*;
     use std::io::Read;
-    use std::sync::mpsc;
+    use std::sync::{Mutex, OnceLock, mpsc};
     use std::thread;
     use windows_sys::Win32::System::Console::{
         ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT,
@@ -118,11 +118,38 @@ mod windows {
         saved_in: Option<u32>,
         /// The output mode to restore, when standard output is a console.
         saved_out: Option<u32>,
-        /// Bytes from standard input. A console's wait handle also signals
-        /// for events that carry no bytes (key releases, focus, resizing),
-        /// so a thread does the blocking reads and this waits with a
-        /// timeout.
-        input: mpsc::Receiver<io::Result<u8>>,
+    }
+
+    /// Bytes from standard input. A console's wait handle also signals for
+    /// events that carry no bytes (key releases, focus, resizing), so a
+    /// thread does the blocking reads and `read_byte` waits with a timeout.
+    /// The thread cannot be stopped while it waits for a key, so there is
+    /// one for the whole process, shared by every `Terminal` in turn
+    /// (`sprocket image --ask` sets up the terminal more than once).
+    fn input() -> &'static Mutex<mpsc::Receiver<io::Result<u8>>> {
+        static INPUT: OnceLock<Mutex<mpsc::Receiver<io::Result<u8>>>> = OnceLock::new();
+        INPUT.get_or_init(|| {
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                let mut buf = [0u8; 256];
+                loop {
+                    let item = match io::stdin().lock().read(&mut buf) {
+                        Ok(0) => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "end of input")),
+                        Ok(n) => {
+                            if buf[..n].iter().any(|&b| tx.send(Ok(b)).is_err()) {
+                                return;
+                            }
+                            continue;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => Err(e),
+                    };
+                    let _ = tx.send(item);
+                    return;
+                }
+            });
+            Mutex::new(rx)
+        })
     }
 
     /// Set the console mode of standard handle `which` to `f` of its
@@ -155,29 +182,9 @@ mod windows {
                 mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING
             })
             .inspect_err(|_| restore(saved_in, None))?;
-            let (tx, input) = mpsc::channel();
-            thread::spawn(move || {
-                let mut buf = [0u8; 256];
-                loop {
-                    let item = match io::stdin().lock().read(&mut buf) {
-                        Ok(0) => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "end of input")),
-                        Ok(n) => {
-                            if buf[..n].iter().any(|&b| tx.send(Ok(b)).is_err()) {
-                                return;
-                            }
-                            continue;
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(e) => Err(e),
-                    };
-                    let _ = tx.send(item);
-                    return;
-                }
-            });
             Ok(Self {
                 saved_in,
                 saved_out,
-                input,
             })
         }
     }
@@ -200,7 +207,8 @@ mod windows {
 
     impl Transport for Terminal {
         fn read_byte(&mut self, timeout: Duration) -> io::Result<Option<u8>> {
-            match self.input.recv_timeout(timeout) {
+            let input = input().lock().unwrap_or_else(|e| e.into_inner());
+            match input.recv_timeout(timeout) {
                 Ok(item) => item.map(Some),
                 Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
                 Err(mpsc::RecvTimeoutError::Disconnected) => {

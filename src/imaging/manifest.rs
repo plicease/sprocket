@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::map::{Map, Mode, Print, Source, State};
+use super::map::{Map, Mode, Naming, Print, Source, State};
 
 const FORMAT: &str = "sprocket-image";
 const VERSION: u32 = 1;
@@ -48,6 +48,10 @@ pub struct Manifest {
     /// Times the operator chose to continue although the source could not
     /// be verified as the same disk.
     pub confirmations: Vec<String>,
+    /// How `sprocket image --ask` named the image. The server's own
+    /// identity is `source.host`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub naming: Option<Naming>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -137,6 +141,7 @@ impl Manifest {
             missing: spans(&|e| e.state == State::Missing),
             fingerprint: map.fingerprint.clone(),
             confirmations: map.confirmations.clone(),
+            naming: map.naming.clone(),
         })
     }
 
@@ -239,6 +244,8 @@ mod tests {
             bios_drive: Some(0x80),
             client_platform: "DOS on x86".to_string(),
             client_version: "0.3.0".to_string(),
+            host: super::super::map::Host::from_name(Some("julian")),
+            volumes: None,
         };
         let mut map = Map::new(source, Mode::Raw);
         map.started = 1_792_713_600;
@@ -290,6 +297,9 @@ mod tests {
         assert_eq!(json["status"], "incomplete");
         assert_eq!(json["mode"], "raw");
         assert_eq!(json["source"]["bios_drive"], 0x80);
+        assert_eq!(json["source"]["host"]["identity"], "advertised");
+        assert_eq!(json["source"]["host"]["name"], "julian");
+        assert!(json.get("naming").is_none());
         assert_eq!(json["failed"][0]["code"], 16);
         assert!(json["missing"][0].get("code").is_none());
     }

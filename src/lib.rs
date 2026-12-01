@@ -8,6 +8,8 @@ pub(crate) mod console;
 pub mod files;
 pub mod imaging;
 pub mod native;
+pub mod ports;
+pub mod prompt;
 pub mod serve;
 pub(crate) mod shell;
 pub mod terminal;

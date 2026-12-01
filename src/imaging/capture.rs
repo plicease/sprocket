@@ -51,6 +51,11 @@ pub struct Options {
     /// floppy is probed and can be wrong. It must fit within the drive's
     /// geometry. A resumed image keeps the geometry it was started with.
     pub geometry: Option<storage::Geometry>,
+    /// How the image was named, recorded in a new image's map and
+    /// manifest; a resumed image keeps its own.
+    pub naming: Option<map::Naming>,
+    /// Only start a new image: refuse to resume one that has a map.
+    pub new_only: bool,
     /// Sync the image and save the map at least this often.
     pub sync_every: Duration,
     /// Times in a row to restart the link after a request gets no
@@ -71,6 +76,8 @@ impl Default for Options {
             max_units: 0,
             recover: 0,
             geometry: None,
+            naming: None,
+            new_only: false,
             sync_every: Duration::from_secs(2),
             reconnects: 3,
             session: session::Options::default(),
@@ -172,6 +179,8 @@ pub enum Error {
     /// The image exists without a progress map, so it is not ours to
     /// change.
     ImageExists(PathBuf),
+    /// A new image was asked for, and this one already exists.
+    NotNew(PathBuf),
     /// The progress map is damaged, so nothing says which of the image's
     /// units are good; the image and map are left as they are.
     MapUnusable {
@@ -203,6 +212,11 @@ impl fmt::Display for Error {
             Error::ImageExists(path) => write!(
                 f,
                 "{} exists and has no progress map; refusing to overwrite it",
+                path.display()
+            ),
+            Error::NotNew(path) => write!(
+                f,
+                "{} already exists; refusing to treat it as a new image",
                 path.display()
             ),
             Error::MapUnusable { map, why } => write!(
@@ -263,6 +277,9 @@ pub fn capture(
     events: &mut dyn FnMut(&Event),
 ) -> Result<Summary, Error> {
     let paths = Paths::new(image);
+    if options.new_only && (paths.image.exists() || paths.map.exists()) {
+        return Err(Error::NotNew(paths.image.clone()));
+    }
     let mut existing = existing_map(&paths)?;
     let mut capture: Option<Capture> = None;
     let mut previous_session = None;
@@ -430,6 +447,13 @@ fn source_of(
         bios_drive: d.bios_drive(),
         client_platform: client.platform.to_string(),
         client_version: client.version.clone(),
+        host: map::Host::from_name(client.name.as_deref()),
+        volumes: reported.volumes().map(|serials| {
+            serials
+                .into_iter()
+                .map(|s| (s != 0).then(|| storage::format_serial(s)))
+                .collect()
+        }),
     }
 }
 
@@ -545,6 +569,7 @@ impl<'o> Capture<'o> {
                     .open(&paths.image)?;
                 let mut map = Map::new(source.clone(), Mode::Raw);
                 map.started = manifest::seconds(SystemTime::now());
+                map.naming = options.naming.clone();
                 (map, image, false)
             }
         };
@@ -1080,6 +1105,16 @@ mod tests {
     /// A server offering `disk` on the far end of the returned transport,
     /// until the transport is dropped.
     fn serve(disk: Arc<MemoryDisk>, max_payload: usize) -> (MemoryTransport, JoinHandle<()>) {
+        serve_named(disk, max_payload, None)
+    }
+
+    /// As `serve`, advertising a machine name.
+    fn serve_named(
+        disk: Arc<MemoryDisk>,
+        max_payload: usize,
+        name: Option<&str>,
+    ) -> (MemoryTransport, JoinHandle<()>) {
+        let name = name.map(str::to_string);
         let (ours, mut theirs) = memory_pair();
         let handle = thread::spawn(move || {
             let tmp = tempfile::tempdir().unwrap();
@@ -1087,6 +1122,7 @@ mod tests {
             let options = server::Options {
                 max_payload,
                 disks: vec![disk as Arc<dyn Disk>],
+                name,
                 ..server::Options::default()
             };
             let _ = server::run(&mut theirs, &root, &options, &mut |_| {});
@@ -1165,6 +1201,59 @@ mod tests {
         assert_eq!(json["status"], "complete");
         assert_eq!(json["sha256"], manifest::sha256(&disk.image()));
         assert_eq!(json["source"]["bios_drive"], 0x80);
+    }
+
+    #[test]
+    fn identity_and_naming_are_recorded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("miles_80m_games.img");
+        let disk = Arc::new(MemoryDisk::new(50, 512, None).with_volumes(&[0x1A2B_3C4D, 0]));
+        let naming = map::Naming {
+            machine: "miles".to_string(),
+            machine_from: map::Origin::Advertised,
+            format: "80m".to_string(),
+            serial: None,
+            serial_from: None,
+            description: Some("games".to_string()),
+        };
+        let fresh = Options {
+            naming: Some(naming.clone()),
+            new_only: true,
+            ..options()
+        };
+        let (mut link, server) = serve_named(disk.clone(), 4090, Some("miles"));
+        let summary = capture(&mut link, &image, &fresh, &mut never, &mut |_| {}).unwrap();
+        drop(link);
+        server.join().unwrap();
+        let map = Map::load(&summary.paths.map).unwrap();
+        assert_eq!(map.source.host, map::Host::from_name(Some("miles")));
+        assert_eq!(
+            map.source.volumes,
+            Some(vec![Some("1A2B-3C4D".to_string()), None])
+        );
+        assert_eq!(map.naming.as_ref(), Some(&naming));
+        let json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&summary.paths.manifest).unwrap()).unwrap();
+        assert_eq!(json["source"]["host"]["identity"], "advertised");
+        assert_eq!(json["source"]["host"]["name"], "miles");
+        assert_eq!(json["source"]["volumes"][0], "1A2B-3C4D");
+        assert_eq!(json["naming"]["description"], "games");
+        assert_eq!(json["naming"]["machine_from"], "advertised");
+
+        // Asked for a new image, an existing one is neither resumed nor
+        // overwritten, map or no map.
+        let (result, _) = run(&disk, &image, &fresh, &mut never);
+        assert!(matches!(result, Err(Error::NotNew(_))), "{result:?}");
+        fs::remove_file(&summary.paths.map).unwrap();
+        let (result, _) = run(&disk, &image, &fresh, &mut never);
+        assert!(matches!(result, Err(Error::NotNew(_))), "{result:?}");
+
+        // A server without a name is recorded as unknown.
+        let other = tmp.path().join("other.img");
+        let (result, _) = run(&disk, &other, &options(), &mut never);
+        let map = Map::load(&result.unwrap().paths.map).unwrap();
+        assert_eq!(map.source.host, map::Host::Unknown);
+        assert_eq!(map.naming, None);
     }
 
     #[test]

@@ -140,6 +140,32 @@ static void version_mismatch(void)
     CHECK(len == 8 && out[4] == ERR_INVALID_REQUEST, "bad magic refused");
 }
 
+/* A machine name goes at the end of HELLO_REPLY, cut to 32 bytes. */
+static void machine_name(void)
+{
+    static const uint8_t hello[] = { 0x01, 0x34, 0x12, 0x00, 'S', 'P', 'R', 'K',
+                                     1, 0, 0x00, 0x04 };
+    const uint8_t *out;
+    int len;
+
+    reset();
+    len = handle(hello, sizeof hello, &out);
+    /* header, magic .. platform (14), version_len, "0.1.0": no name */
+    CHECK(len == 4 + 14 + 5, "no name, no trailing field");
+
+    reset();
+    cl.name = "miles";
+    len = handle(hello, sizeof hello, &out);
+    CHECK(len == 4 + 14 + 5 + 1 + 5 && out[4 + 19] == 5
+              && memcmp(out + 4 + 20, "miles", 5) == 0,
+          "name after the version");
+
+    reset();
+    cl.name = "a-name-that-is-longer-than-thirty-two-bytes";
+    len = handle(hello, sizeof hello, &out);
+    CHECK(len == 4 + 14 + 5 + 1 + 32 && out[4 + 19] == 32, "long name cut to 32");
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2) {
@@ -150,6 +176,7 @@ int main(int argc, char **argv)
     fixtures();
     sessions_and_duplicates();
     version_mismatch();
+    machine_name();
     printf("test_proto: %d failures\n", failures);
     return failures != 0;
 }

@@ -12,6 +12,7 @@ static uint8_t refusal[FRAME_HEADER_LEN + 4];
 void client_init(struct client *c, uint8_t *resp)
 {
     c->minor = 0;
+    c->name = 0;
     c->handler = 0;
     c->reset = 0;
     c->session = 0;
@@ -68,6 +69,7 @@ static uint16_t hello(struct client *c, const uint8_t *body, uint16_t len)
     uint16_t in_len = (uint16_t)(len - FRAME_HEADER_LEN);
     uint8_t *p;
     uint16_t version_len;
+    uint16_t name_len = 0;
 
     if (in_len < 8 || memcmp(in, magic, 4) != 0) {
         return error_body(c->resp, body, ERR_INVALID_REQUEST, 0, 0);
@@ -92,7 +94,17 @@ static uint16_t hello(struct client *c, const uint8_t *body, uint16_t len)
     p[12] = c->platform;
     p[13] = (uint8_t)version_len;
     memcpy(p + 14, c->version, version_len);
-    return (uint16_t)(FRAME_HEADER_LEN + 14 + version_len);
+    /* A trailing field, safe for hosts that do not know it. */
+    if (c->name != 0 && *c->name != '\0') {
+        name_len = (uint16_t)strlen(c->name);
+        if (name_len > PROTO_NAME_MAX) {
+            name_len = PROTO_NAME_MAX;
+        }
+        p[14 + version_len] = (uint8_t)name_len;
+        memcpy(p + 15 + version_len, c->name, name_len);
+        name_len++;
+    }
+    return (uint16_t)(FRAME_HEADER_LEN + 14 + version_len + name_len);
 }
 
 static uint16_t execute(struct client *c, const uint8_t *body, uint16_t len)

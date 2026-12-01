@@ -18,6 +18,7 @@ use sprocket::xmodem::{self, Event, RetryReason};
 use sprocket::{serve, transport, zmodem};
 
 mod config;
+mod wizard;
 
 /// The serial port used when --port is not given.
 #[cfg(windows)]
@@ -52,7 +53,7 @@ enum Command {
     Hello(HelloArgs),
     /// Image a disk from a SPROCKET server (`SPROCKET SERVER /D` on DOS)
     /// into a raw image, with a progress map and a manifest; run again to
-    /// resume
+    /// resume. --ask chooses the port, disk and file name interactively
     Image(ImageArgs),
 }
 
@@ -135,6 +136,11 @@ struct ServeArgs {
     #[arg(long, value_name = "FILE")]
     disk: Vec<PathBuf>,
 
+    /// This machine's name, advertised to clients (native mode); `sprocket
+    /// image --ask` names images by it. Up to 32 printable characters
+    #[arg(long, env = "SPROCKET_NAME", value_parser = NonEmptyStringValueParser::new())]
+    name: Option<String>,
+
     /// Seconds without input before a session returns to the banner
     /// (terminal mode)
     #[arg(long, default_value_t = 600)]
@@ -208,6 +214,14 @@ struct ImageArgs {
     #[arg(long, conflicts_with_all = ["device", "output"])]
     list: bool,
 
+    /// Image a new disk interactively: choose the port, baud rate and disk
+    /// with the arrow keys, and answer questions that name the image file
+    /// in the current directory. Options given on the command line are
+    /// used without asking; the environment and --config give the
+    /// starting choices
+    #[arg(long, conflicts_with_all = ["list", "output", "yes"])]
+    ask: bool,
+
     /// Device number to image, from --list
     #[arg(long)]
     device: Option<u8>,
@@ -249,6 +263,19 @@ struct ImageArgs {
     /// Append a timestamped byte-level trace of the link to FILE
     #[arg(long, value_name = "FILE")]
     trace: Option<PathBuf>,
+
+    /// Which options were given on the command line, for --ask.
+    #[arg(skip)]
+    given: Given,
+}
+
+/// Options of `image` given on the command line, which `--ask` uses
+/// without asking.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Given {
+    port: bool,
+    baud: bool,
+    device: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -284,8 +311,8 @@ fn strict() -> clap::Command {
         .mut_subcommand("send", |c| c.mut_arg("file", |a| a.required(true)))
         .mut_subcommand("serve", |c| c.mut_arg("root", |a| a.required(true)))
         .mut_subcommand("image", |c| {
-            c.mut_arg("device", |a| a.required_unless_present("list"))
-                .mut_arg("output", |a| a.required_unless_present("list"))
+            c.mut_arg("device", |a| a.required_unless_present_any(["list", "ask"]))
+                .mut_arg("output", |a| a.required_unless_present_any(["list", "ask"]))
         })
 }
 
@@ -303,6 +330,14 @@ where
         _ => strict().try_get_matches_from(&args)?,
     };
     let mut cli = Cli::from_arg_matches(&matches)?;
+    if let (Command::Image(a), Some(("image", sub))) = (&mut cli.command, matches.subcommand()) {
+        let given = |id: &str| sub.value_source(id) == Some(clap::parser::ValueSource::CommandLine);
+        a.given = Given {
+            port: given("port"),
+            baud: given("baud"),
+            device: given("device"),
+        };
+    }
     let Some(path) = cli.config.clone() else {
         return Ok(cli);
     };
@@ -326,10 +361,10 @@ where
     match &cli.command {
         Command::Send(a) if a.file.is_none() => return Err(missing("FILE", "file")),
         Command::Serve(a) if a.root.is_none() => return Err(missing("--root", "root")),
-        Command::Image(a) if !a.list && a.device.is_none() => {
+        Command::Image(a) if !a.list && !a.ask && a.device.is_none() => {
             return Err(missing("--device (or --list)", "device"));
         }
-        Command::Image(a) if !a.list && a.output.is_none() => {
+        Command::Image(a) if !a.list && !a.ask && a.output.is_none() => {
             return Err(missing("--output (or --list)", "output"));
         }
         _ => {}
@@ -371,6 +406,20 @@ fn check_serve(args: &ServeArgs) -> anyhow::Result<()> {
     if !args.disk.is_empty() && args.mode == Mode::Terminal {
         anyhow::bail!("--disk needs --mode native");
     }
+    if let Some(name) = &args.name {
+        if args.mode == Mode::Terminal {
+            anyhow::bail!("--name needs --mode native");
+        }
+        if name.len() > native::session::MAX_NAME_LEN
+            || !name.bytes().all(|b| (0x20..0x7f).contains(&b))
+            || name.trim().is_empty()
+        {
+            anyhow::bail!(
+                "--name {name:?} is not usable: give 1 to {} printable ASCII characters",
+                native::session::MAX_NAME_LEN
+            );
+        }
+    }
     Ok(())
 }
 
@@ -401,6 +450,7 @@ fn serve(args: ServeArgs) -> anyhow::Result<()> {
     let native = native::server::Options {
         writable: args.writable,
         disks,
+        name: args.name.clone(),
         ..native::server::Options::default()
     };
     let what = match (args.mode, args.writable) {
@@ -414,6 +464,9 @@ fn serve(args: ServeArgs) -> anyhow::Result<()> {
         args.port,
         args.baud
     ));
+    if let (Some(name), Mode::Native) = (&args.name, args.mode) {
+        log(&format!("telling clients this machine is {name}"));
+    }
     // Keep serving across emulator restarts and dropped TCP links.
     loop {
         match open_link(&args.port, args.baud, trace.as_ref()) {
@@ -543,6 +596,10 @@ fn hello_session(
         session.max_payload()
     );
     println!("capabilities: {}", client.capabilities);
+    match &client.name {
+        Some(name) => println!("machine name: {name}"),
+        None => println!("machine name: (none advertised)"),
+    }
 
     // Every byte value, so escaping is exercised in both directions.
     let data: Vec<u8> = (0..session.max_payload()).map(|i| i as u8).collect();
@@ -562,29 +619,29 @@ fn hello_session(
 }
 
 fn image(args: ImageArgs) -> anyhow::Result<()> {
+    if args.ask {
+        return wizard::run(args);
+    }
     let trace = open_trace(args.trace.as_ref(), "image")?;
     let mut link = open_link(&args.port, args.baud, trace.as_ref())
         .with_context(|| format!("cannot open {}", args.port))?;
-    let options = session::Options {
-        baud: args.baud,
-        wait: Duration::from_secs(args.wait),
-        ..session::Options::default()
-    };
+    let options = image_session(&args);
     eprintln!(
         "calling the server on {}; waiting up to {}s",
         args.port, args.wait
     );
-    let (devices, listed) = list_disks(link.as_mut(), &options)?;
+    let listed = list_disks(link.as_mut(), &options)?;
     let (Some(device), Some(output)) = (args.device, args.output.as_ref()) else {
-        if devices.is_empty() {
+        if listed.devices.is_empty() {
             println!("the server offers no disks");
         }
-        for d in &devices {
+        for d in &listed.devices {
             println!("{}", describe_disk(d));
         }
         return Ok(());
     };
-    let d = devices
+    let d = listed
+        .devices
         .iter()
         .find(|d| d.device == device)
         .with_context(|| format!("the server has no device {device}; see --list"))?;
@@ -597,80 +654,138 @@ fn image(args: ImageArgs) -> anyhow::Result<()> {
                 paths.image.display()
             );
         }
-        // A floppy's geometry is probed by the client, and can be wrong:
-        // unless the operator gave one, propose it and let them choose.
-        let probed = d.kind == native::storage::DiskKind::Removable && d.chs();
-        let given = args.geometry.or(args.format);
-        if probed && given.is_none() && args.yes {
-            let g = d.geometry.expect("probed geometry");
-            anyhow::bail!(
-                "the geometry of {}, {}/{}/{}, was probed from the inserted disk and may be \
-                 wrong; check it, and give it with --format or --geometry to image without asking",
-                d.label,
-                g.cylinders,
-                g.heads,
-                g.sectors
-            );
-        }
-        let mut chosen = given;
-        loop {
-            let geometry = chosen.or(d.geometry.filter(|_| d.chs()));
-            let units = chosen.map_or(u64::from(d.unit_count), |g| u64::from(g.units()));
-            let bytes = units * u64::from(d.unit_size);
-            let wire = bytes * 10 / u64::from(args.baud.max(1));
-            let by = geometry.map_or(String::new(), |g| {
-                format!(
-                    " by geometry {}/{}/{}{}",
-                    g.cylinders,
-                    g.heads,
-                    g.sectors,
-                    if probed && chosen.is_none() {
-                        " (probed from the inserted disk)"
-                    } else {
-                        ""
-                    }
-                )
-            });
-            let prompt = format!(
-                "image device {} ({}, {}){by} into {} (at least {} on the wire at {} baud)?",
-                d.device,
-                d.label,
-                size(bytes),
-                paths.image.display(),
-                duration(wire),
-                args.baud
-            );
-            if args.yes {
-                break;
-            }
-            if !probed || chosen.is_some() {
-                if !ask(&prompt) {
-                    anyhow::bail!("not started");
-                }
-                break;
-            }
-            match ask_geometry(&prompt) {
-                Some(Choice::Yes) => break,
-                Some(Choice::Geometry(g)) => chosen = Some(g),
-                None => anyhow::bail!("not started"),
-            }
-        }
-        geometry = chosen;
+        geometry = confirm_start(d, &args, &paths.image)?;
     }
-
     let capture_options = capture::Options {
         device,
+        geometry,
+        session: session::Options {
+            previous_session: Some(listed.session),
+            ..options
+        },
+        ..capture_settings(&args)
+    };
+    run_capture(
+        link.as_mut(),
+        output,
+        &capture_options,
+        args.yes,
+        trace.as_ref(),
+    )
+}
+
+/// Session settings for `image`.
+fn image_session(args: &ImageArgs) -> session::Options {
+    session::Options {
+        baud: args.baud,
+        wait: Duration::from_secs(args.wait),
+        ..session::Options::default()
+    }
+}
+
+/// Capture settings from `image`'s options, before the device, geometry
+/// and session are known.
+fn capture_settings(args: &ImageArgs) -> capture::Options {
+    capture::Options {
         retries: args.retries,
         max_units: args.max_units,
         recover: args.recover,
-        geometry,
-        session: session::Options {
-            previous_session: Some(listed),
-            ..options
-        },
         ..capture::Options::default()
-    };
-    let yes = args.yes;
+    }
+}
+
+/// Whether a disk's geometry was probed by the client (a floppy's is
+/// probed from the inserted disk), and so may be wrong.
+fn probed(d: &native::storage::Descriptor) -> bool {
+    d.kind == native::storage::DiskKind::Removable && d.chs()
+}
+
+/// The question that starts imaging `d` by `chosen` (the operator's
+/// geometry, if any) into `into`.
+fn start_question(
+    d: &native::storage::Descriptor,
+    chosen: Option<native::storage::Geometry>,
+    baud: u32,
+    into: &std::path::Path,
+) -> String {
+    let geometry = chosen.or(d.geometry.filter(|_| d.chs()));
+    let units = chosen.map_or(u64::from(d.unit_count), |g| u64::from(g.units()));
+    let bytes = units * u64::from(d.unit_size);
+    let wire = bytes * 10 / u64::from(baud.max(1));
+    let by = geometry.map_or(String::new(), |g| {
+        format!(
+            " by geometry {}/{}/{}{}",
+            g.cylinders,
+            g.heads,
+            g.sectors,
+            if probed(d) && chosen.is_none() {
+                " (probed from the inserted disk)"
+            } else {
+                ""
+            }
+        )
+    });
+    format!(
+        "image device {} ({}, {}){by} into {} (at least {} on the wire at {baud} baud)?",
+        d.device,
+        d.label,
+        size(bytes),
+        into.display(),
+        duration(wire),
+    )
+}
+
+/// Confirm imaging `d` into a new image, choosing the geometry where the
+/// client probed it; returns the operator's geometry, if any.
+fn confirm_start(
+    d: &native::storage::Descriptor,
+    args: &ImageArgs,
+    into: &std::path::Path,
+) -> anyhow::Result<Option<native::storage::Geometry>> {
+    // A floppy's geometry is probed by the client, and can be wrong:
+    // unless the operator gave one, propose it and let them choose.
+    let given = args.geometry.or(args.format);
+    if probed(d) && given.is_none() && args.yes {
+        let g = d.geometry.expect("probed geometry");
+        anyhow::bail!(
+            "the geometry of {}, {}/{}/{}, was probed from the inserted disk and may be \
+             wrong; check it, and give it with --format or --geometry to image without asking",
+            d.label,
+            g.cylinders,
+            g.heads,
+            g.sectors
+        );
+    }
+    let mut chosen = given;
+    loop {
+        let prompt = start_question(d, chosen, args.baud, into);
+        if args.yes {
+            return Ok(chosen);
+        }
+        if !probed(d) || chosen.is_some() {
+            if !ask(&prompt) {
+                anyhow::bail!("not started");
+            }
+            return Ok(chosen);
+        }
+        match ask_geometry(&prompt) {
+            Some(Choice::Yes) => return Ok(chosen),
+            Some(Choice::Geometry(g)) => chosen = Some(g),
+            None => anyhow::bail!("not started"),
+        }
+    }
+}
+
+/// Run a capture with progress on standard error, and report how it
+/// ended. Questions about the disk are asked on the terminal, or answered
+/// yes with `yes`.
+fn run_capture(
+    link: &mut dyn transport::Transport,
+    output: &std::path::Path,
+    capture_options: &capture::Options,
+    yes: bool,
+    trace: Option<&Trace>,
+) -> anyhow::Result<()> {
     let mut confirm = |q: &capture::Question| {
         if yes {
             eprintln!("warning: {q}; continuing (--yes)");
@@ -688,7 +803,7 @@ fn image(args: ImageArgs) -> anyhow::Result<()> {
                 mid_line = false;
             }
             eprintln!("{text}");
-            if let Some(trace) = &trace {
+            if let Some(trace) = trace {
                 trace.note(text);
             }
         };
@@ -736,20 +851,14 @@ fn image(args: ImageArgs) -> anyhow::Result<()> {
             capture::Event::Progress { .. } => {}
         }
     };
-    let result = capture::capture(
-        link.as_mut(),
-        output,
-        &capture_options,
-        &mut confirm,
-        &mut events,
-    );
+    let result = capture::capture(link, output, capture_options, &mut confirm, &mut events);
     if mid_line {
         eprintln!();
     }
     let summary = match result {
         Ok(summary) => summary,
         Err(e) => {
-            if let Some(trace) = &trace {
+            if let Some(trace) = trace {
                 trace.note(&format!("{e}"));
             }
             return Err(e.into());
@@ -786,20 +895,33 @@ fn image(args: ImageArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The server's disks, from a session of its own, and that session's ID.
+/// What a server said in a session of its own: its disks, itself, and the
+/// session's ID.
+struct Listed {
+    devices: Vec<native::storage::Descriptor>,
+    client: session::ClientInfo,
+    session: u16,
+}
+
+/// The server's disks, from a session of its own.
 fn list_disks(
     link: &mut dyn transport::Transport,
     options: &session::Options,
-) -> anyhow::Result<(Vec<native::storage::Descriptor>, u16)> {
+) -> anyhow::Result<Listed> {
     let mut session =
         session::Session::connect(link, options, |_| {}).context("cannot start a session")?;
     if !session.has_storage() {
         anyhow::bail!("the server offers no disks (on DOS, start it with SPROCKET SERVER /D)");
     }
     let devices = session.storage_list().context("cannot list disks")?;
+    let client = session.client().clone();
     let id = session.session_id();
     session.close().context("CLOSE failed")?;
-    Ok((devices, id))
+    Ok(Listed {
+        devices,
+        client,
+        session: id,
+    })
 }
 
 fn describe_disk(d: &native::storage::Descriptor) -> String {
@@ -829,6 +951,16 @@ fn describe_disk(d: &native::storage::Descriptor) -> String {
             ", drive {}/{}/{}",
             g.cylinders, g.heads, g.sectors
         ));
+    }
+    match d.volumes().as_deref() {
+        None => {}
+        Some([]) => text.push_str(", no volumes"),
+        Some([0]) => text.push_str(", 1 volume without a serial number"),
+        Some([serial]) => text.push_str(&format!(
+            ", volume {}",
+            native::storage::format_serial(*serial)
+        )),
+        Some(v) => text.push_str(&format!(", {} partitions", v.len())),
     }
     text
 }

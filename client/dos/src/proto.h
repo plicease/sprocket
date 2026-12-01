@@ -49,6 +49,9 @@
 /* The highest minor version implemented: 1 adds file trees. */
 #define PROTO_MINOR 1
 
+/* Longest machine name in HELLO_REPLY. */
+#define PROTO_NAME_MAX 32
+
 #define PLATFORM_DOS 1
 #define PLATFORM_LINUX 3
 
@@ -67,6 +70,9 @@ struct client {
     uint32_t capabilities;
     uint8_t platform;
     const char *version;
+    /* The machine's name, sent at the end of HELLO_REPLY when not NULL:
+     * printable ASCII, at most PROTO_NAME_MAX bytes. */
+    const char *name;
     /* Minor version to offer: 0, or 1 with a tree handler. */
     uint8_t minor;
     /* Optional: other requests, and what to undo when a session ends. */
@@ -96,8 +102,8 @@ struct client {
     uint16_t duplicates;
 };
 
-/* resp must hold max_payload + 4 bytes. Sets minor, handler and reset to
- * their defaults (0, none); set them after this call. */
+/* resp must hold max_payload + 4 bytes. Sets minor, name, handler and
+ * reset to their defaults (0, none); set them after this call. */
 void client_init(struct client *c, uint8_t *resp);
 
 /*

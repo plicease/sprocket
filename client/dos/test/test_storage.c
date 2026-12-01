@@ -46,6 +46,10 @@ static struct {
  * boundary), once. */
 static uint8_t multi_status;
 static uint8_t corrected; /* status for every successful read */
+/* Sectors with these contents instead of stamps, by linear unit of the
+ * fixed disk (device 1), for finding volumes; NULL for none. */
+static const uint8_t *fixed_sector0;
+static const uint8_t *fixed_sector17;
 static int reads, resets;
 
 uint8_t disk_find(struct disk *disks, uint8_t max)
@@ -66,7 +70,6 @@ uint8_t disk_read(const struct disk *d, uint16_t cylinder, uint8_t head, uint8_t
 {
     uint8_t i;
 
-    (void)d;
     reads++;
     if (count > 1 && multi_status) {
         uint8_t status = multi_status;
@@ -83,6 +86,13 @@ uint8_t disk_read(const struct disk *d, uint16_t cylinder, uint8_t head, uint8_t
     for (i = 0; i < count; i++) {
         memset(buf + i * DISK_SECTOR, stamp(cylinder, head, (uint8_t)(sector + i)),
                DISK_SECTOR);
+    }
+    if (d->bios == 0x80 && cylinder == 0 && count == 1) {
+        if (head == 0 && sector == 1 && fixed_sector0 != NULL) {
+            memcpy(buf, fixed_sector0, DISK_SECTOR);
+        } else if (head == 1 && sector == 1 && fixed_sector17 != NULL) {
+            memcpy(buf, fixed_sector17, DISK_SECTOR);
+        }
     }
     return corrected;
 }
@@ -126,6 +136,11 @@ static uint16_t get16(const uint8_t *p)
     return (uint16_t)(p[0] | (p[1] << 8));
 }
 
+static uint32_t get32(const uint8_t *p)
+{
+    return get16(p) | ((uint32_t)get16(p + 2) << 16);
+}
+
 static int all(const uint8_t *p, uint8_t value)
 {
     int i;
@@ -145,18 +160,21 @@ static void test_list(void)
 
     CHECK(storage_init() == 2);
     n = request(MSG_STORAGE_LIST, NULL, 0, LIMIT);
-    CHECK(n == 1 + 2 * 26 + 17 + 13);
+    /* The floppy has one volume (with no serial, as its stamped sector 0
+     * has no BIOS parameter block); the fixed disk none. */
+    CHECK(n == 1 + 2 * 26 + 17 + 13 + 7 + 3);
     CHECK(out[0] == 2);
     p = out + 1;
-    CHECK(p[0] == 25 + 17);
+    CHECK(p[0] == 25 + 7 + 17);
     CHECK(p[1] == 0 && p[2] == 1 && p[3] == 0x02);
     CHECK(get16(p + 4) == 512);
     CHECK(get16(p + 6) == 720 && get16(p + 8) == 0);
     CHECK(get16(p + 10) == 40 && p[12] == 2 && p[13] == 9 && p[14] == 1);
-    CHECK(p[15] == 9 && p[16] == 1 && p[17] == 1 && p[18] == 0x00);
+    CHECK(p[16] == 1 && p[17] == 1 && p[18] == 0x00);
     /* The drive's geometry, beside the probed medium's. */
     CHECK(p[19] == 2 && p[20] == 4 && get16(p + 21) == 80 && p[23] == 2 && p[24] == 15);
-    CHECK(p[25] == 17 && memcmp(p + 26, "BIOS 00 (A:) 360K", 17) == 0);
+    CHECK(p[15] == 9 + 7 && p[25] == 3 && p[26] == 5 && p[27] == 1 && get32(p + 28) == 0);
+    CHECK(p[32] == 17 && memcmp(p + 33, "BIOS 00 (A:) 360K", 17) == 0);
     p += 1 + p[0];
     CHECK(p[1] == 1 && p[2] == 2);
     CHECK(get16(p + 6) == 6800);
@@ -166,14 +184,94 @@ static void test_list(void)
     CHECK(request(MSG_STORAGE_LIST, NULL, 0, 40) == -1);
     CHECK(class == ERR_INVALID_REQUEST);
 
-    /* No geometry: no CHS, and no units. */
+    /* No geometry: no CHS, no units, and no volumes. */
     stub_count = 1;
     stub[0].cylinders = 0;
     request(MSG_STORAGE_LIST, NULL, 0, LIMIT);
-    CHECK(out[0] == 1 && out[4] == 0 && get16(out + 7) == 0);
+    CHECK(out[0] == 1 && out[4] == 0 && get16(out + 7) == 0 && out[16] == 9);
     stub[0].cylinders = 40;
     stub_count = 2;
     CHECK(storage_init() == 2);
+}
+
+/* The second descriptor's volumes meta: returns its count, or -1 if it
+ * has none, with the serials in serials. */
+static int fixed_volumes(uint32_t *serials)
+{
+    const uint8_t *p;
+    int i;
+
+    CHECK(request(MSG_STORAGE_LIST, NULL, 0, LIMIT) > 0);
+    p = out + 1;
+    p += 1 + p[0];
+    if (p[15] == 9) {
+        return -1;
+    }
+    CHECK(p[25] == 3 && p[26] == 1 + 4 * p[27]);
+    for (i = 0; i < p[27]; i++) {
+        serials[i] = get32(p + 28 + 4 * i);
+    }
+    return p[27];
+}
+
+static void put_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+/* A FAT boot sector with an extended BPB holding serial. */
+static void boot_sector(uint8_t *s, uint32_t serial)
+{
+    memset(s, 0, DISK_SECTOR);
+    s[0] = 0xEB;
+    s[12] = 2; /* 512 bytes a sector */
+    s[0x16] = 3;
+    s[0x26] = 0x29;
+    put_le32(s + 0x27, serial);
+    s[510] = 0x55;
+    s[511] = 0xAA;
+}
+
+static void test_volumes(void)
+{
+    static uint8_t mbr[DISK_SECTOR];
+    static uint8_t boot[DISK_SECTOR];
+    uint32_t serials[4];
+
+    /* One partition, at unit 17 (cylinder 0, head 1, sector 1). */
+    memset(mbr, 0, sizeof mbr);
+    mbr[446] = 0x80;
+    mbr[446 + 4] = 0x06;
+    put_le32(mbr + 446 + 8, 17);
+    mbr[510] = 0x55;
+    mbr[511] = 0xAA;
+    boot_sector(boot, 0x1A2B3C4DUL);
+    fixed_sector0 = mbr;
+    fixed_sector17 = boot;
+    CHECK(fixed_volumes(serials) == 1 && serials[0] == 0x1A2B3C4DUL);
+
+    /* A second, extended, partition: counted, with no serial. */
+    mbr[462 + 4] = 0x05;
+    put_le32(mbr + 462 + 8, 1000);
+    CHECK(fixed_volumes(serials) == 2 && serials[0] == 0x1A2B3C4DUL && serials[1] == 0);
+
+    /* No partition table: a disk formatted as one volume. */
+    fixed_sector0 = boot;
+    CHECK(fixed_volumes(serials) == 1 && serials[0] == 0x1A2B3C4DUL);
+
+    /* Sector 0 unreadable: no volumes meta at all. */
+    fixed_sector0 = NULL;
+    fixed_sector17 = NULL;
+    bad.c = 0;
+    bad.h = 0;
+    bad.s = 1;
+    bad.status = 0x04;
+    bad.times = 255;
+    CHECK(fixed_volumes(serials) == -1);
+    bad.times = 0;
 }
 
 static void test_track_read(void)
@@ -270,6 +368,7 @@ static void test_refusals(void)
 int main(void)
 {
     test_list();
+    test_volumes();
     test_track_read();
     test_fallback();
     test_beyond_the_probe();

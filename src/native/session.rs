@@ -27,6 +27,8 @@ pub const MINOR: u8 = 1;
 
 /// Longest client version string a `HELLO_REPLY` may carry.
 const MAX_VERSION_LEN: usize = 32;
+/// Longest machine name a `HELLO_REPLY` may carry (its trailing `name`).
+pub const MAX_NAME_LEN: usize = 32;
 
 /// Host settings for a session.
 #[derive(Clone, Debug)]
@@ -160,6 +162,9 @@ pub struct ClientInfo {
     pub capabilities: Capabilities,
     pub platform: Platform,
     pub version: String,
+    /// The machine's name, from the optional trailing field (for example
+    /// `SPROCKET_NAME` on DOS); `None` when the server gave none.
+    pub name: Option<String>,
 }
 
 /// `ERROR` classes (`docs/protocol-v1.md` section 4).
@@ -691,6 +696,7 @@ fn parse_hello_reply(payload: &[u8]) -> Result<ClientInfo, Error> {
             capabilities: Capabilities::default(),
             platform: Platform::Other(0),
             version: String::new(),
+            name: None,
         });
     }
     let max_payload = f.u16()?;
@@ -708,6 +714,20 @@ fn parse_hello_reply(payload: &[u8]) -> Result<ClientInfo, Error> {
         )));
     }
     let version = String::from_utf8_lossy(f.take(len)?).into_owned();
+    // A trailing field, which older clients do not send: the machine's
+    // name. Any bytes after it belong to later minor versions.
+    let name = match f.data.is_empty() {
+        true => None,
+        false => {
+            let len = usize::from(f.u8()?);
+            if len > MAX_NAME_LEN {
+                return Err(Error::Protocol(format!(
+                    "client machine name of {len} bytes is too long"
+                )));
+            }
+            valid_name(f.take(len)?)
+        }
+    };
     Ok(ClientInfo {
         major,
         minor,
@@ -716,7 +736,20 @@ fn parse_hello_reply(payload: &[u8]) -> Result<ClientInfo, Error> {
         capabilities,
         platform,
         version,
+        name,
     })
+}
+
+/// A machine name as advertised: printable ASCII, without leading or
+/// trailing spaces; `None` if that leaves nothing.
+pub fn valid_name(bytes: &[u8]) -> Option<String> {
+    let text: String = bytes
+        .iter()
+        .filter(|b| (0x20..0x7f).contains(*b))
+        .map(|&b| char::from(b))
+        .collect();
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 fn parse_error(payload: &[u8]) -> Result<ClientError, Error> {
@@ -800,6 +833,7 @@ mod tests {
                 capabilities: Capabilities(3),
                 platform: Platform::Dos,
                 version: "0.1.0".to_string(),
+                name: None,
             }
         );
         assert_eq!(info.capabilities.to_string(), "FILE_WRITE, FILE_REPLACE");
@@ -879,7 +913,8 @@ mod tests {
         let config = Config {
             minor: 4,
             max_payload: 4096,
-            reply_extra: vec![0xAA, 0xBB],
+            // An empty name, then fields of a later minor version.
+            reply_extra: vec![0, 0xAA, 0xBB],
             ..Config::default()
         };
         let options = Options {
@@ -888,9 +923,37 @@ mod tests {
         };
         let (limits, _, _) = with_client(config, options, |session| {
             let session = session.unwrap();
-            (session.max_payload(), session.minor())
+            (
+                session.max_payload(),
+                session.minor(),
+                session.client().name.clone(),
+            )
         });
-        assert_eq!(limits, (1024, MINOR));
+        assert_eq!(limits, (1024, MINOR, None));
+    }
+
+    #[test]
+    fn hello_reply_may_name_the_machine() {
+        let name = |extra: &[u8]| {
+            let config = Config {
+                reply_extra: extra.to_vec(),
+                ..Config::default()
+            };
+            with_client(config, options(), |session| {
+                session.map(|s| s.client().name.clone())
+            })
+            .0
+        };
+        assert_eq!(name(b"").unwrap(), None);
+        assert_eq!(name(b"\x05miles").unwrap().as_deref(), Some("miles"));
+        assert_eq!(
+            name(b"\x08 julian \xff").unwrap().as_deref(),
+            Some("julian")
+        );
+        assert_eq!(name(b"\x03   ").unwrap(), None);
+        // Longer than allowed, or cut short.
+        assert!(name(&[33; 34]).is_err());
+        assert!(name(b"\x09miles").is_err());
     }
 
     #[test]
@@ -923,9 +986,10 @@ mod tests {
         let info = parse_hello_reply(&good).unwrap();
         assert_eq!((info.max_payload, info.version.as_str()), (512, "0.1.0"));
 
-        // Trailing fields from a later minor version are ignored.
+        // An empty machine name, then trailing fields from a later minor
+        // version, which are ignored.
         let mut longer = good.clone();
-        longer.extend_from_slice(&[9, 9, 9]);
+        longer.extend_from_slice(&[0, 9, 9, 9]);
         assert_eq!(parse_hello_reply(&longer).unwrap(), info);
 
         assert!(parse_hello_reply(&good[..good.len() - 1]).is_err());

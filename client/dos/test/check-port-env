@@ -41,6 +41,34 @@ for mode in SERVER CLIENT; do
     expect /no/such/arg-port - $mode /no/such/arg-port
 done
 
+expect /no/such/arg-port /no/such/env-port SERVER /NAME:miles /no/such/arg-port
+expect /no/such/arg-port /no/such/env-port SERVER /no/such/arg-port /name:julian
+
+# refuse ENV ARGS...: with SPROCKET_NAME=ENV, SERVER refuses the name.
+refuse() {
+    env=$1
+    shift
+    out=$(env SPROCKET_NAME="$env" "$prog" SERVER /no/such/port "$@" </dev/null 2>&1)
+    case $out in
+    *"Not a usable name"*) ;;
+    *)
+        echo "FAIL: SPROCKET_NAME=$env $*: wanted a refusal, got: $out" >&2
+        failures=$((failures + 1))
+        ;;
+    esac
+}
+
+refuse "$(printf '%040d' 0)"
+refuse miles /NAME:
+# A usable name goes on to open the port.
+case $(env SPROCKET_NAME=miles "$prog" SERVER /no/such/port </dev/null 2>&1) in
+*"Cannot open /no/such/port:"*) ;;
+*)
+    echo "FAIL: SPROCKET_NAME=miles was refused" >&2
+    failures=$((failures + 1))
+    ;;
+esac
+
 if [ "$failures" -ne 0 ]; then
     exit 1
 fi
