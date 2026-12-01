@@ -191,6 +191,34 @@ The whole gap is in `fwrite`. A download's payload is 1016 bytes (the 1 KB limit
 
 `src/wbuf.c` now gathers a received file's writes into whole 4 KB blocks, in both roles: downloads in `SPROCKET CLIENT`, and uploads to `SPROCKET SERVER`. It makes `SPROCKET.EXE` 176 bytes larger (32,854 bytes), against about 1.9 KB for `setvbuf`, which links `malloc` and `free`. `test/test_wbuf.c` checks that only whole blocks reach the file before the end, and `dosbox-client.sh` and `dosbox-tree.sh` now move a 20,000-byte file in each direction. On the NuXT at 9.54 MHz and 57600 baud, with output redirected, the build with `wbuf.c` (commit 90357b4, SHA-256 `d302b2bc…5cb7`) downloaded the same 128 KB file in 35.1 and 35.1 s, against 35.7 and 35.7 s with Open Watcom's runtime in the same session: 0.6 s (1.7%) faster, where libc16 0.19 without it took about 39 s. Uploads to `SPROCKET SERVER` with `wbuf.c` have not been timed on the NuXT. Uploads (`put`) were not timed on the hardware.
 
+### Real hardware: IBM PS/2 Model 50 (`julian`) floppy imaging (2026-11-30)
+
+On **2026-11-30 Mountain time** (2026-12-01 UTC), an IBM PS/2 Model 50 (`julian`, 80286) ran DOS `SPROCKET SERVER COM1 115200 /D` and served its **physical A: floppy drive** to Linux `twintwist` over a null-modem connection (`/dev/ttyS1`, 115200 baud, 8N1). The DOS server identified itself as **SPROCKET 0.6.0**; the capture manifest reports host version **0.4.0**. Earlier `sprocket image --list` detected BIOS 00h (A:, removable 1.44 MB) and BIOS 80h (fixed 29.0 MB). Only the floppy was imaged.
+
+The host command was `sprocket image --port /dev/ttyS1 --baud 115200 --device 0 --output julian-disc-a-img`. The proposed **80 cylinders / 2 heads / 18 sectors** geometry, probed from the inserted floppy, was accepted interactively. With the default 1024-byte maximum payload, the server returned **one 512-byte sector per request**.
+
+| Capture result | Observed |
+| --- | --- |
+| Disk | 1.44 MB, 80/2/18, 2880 × 512-byte sectors |
+| Captured | **2880 / 2880** sectors |
+| Missing / failed / skipped | **0 / 0 / 0** |
+| Suspect / conflicting | **0 / 0** |
+| Progress map | One contiguous `captured` range, `[0, 2880)`; `attempts: 1`, `retries: 3` |
+| Start / finish (UTC) | 2026-12-01 04:44:37 / 04:54:49 (**10 min 12 s** elapsed) |
+| Image size | **1,474,560 bytes** |
+| Image SHA-256 (manifest) | `c2e79fcd352baa74123f7f7eb05715cad20791327a8fc4f51b0c59890399f6f5` |
+
+The three output artifacts (`julian-disc-a-img`, `.map`, and `.json`) were subsequently available on `athena` as `julian-disc-a.img`, `julian-disc-a.img.map`, and `julian-disc-a.img.json`. The manifest's `image` field retains the original `julian-disc-a-img` name; rename all related artifacts consistently before attempting resume. The SHA-256 above is **reported by the manifest**, not a separately supplied `sha256sum` comparison after copying.
+
+**Post-capture checks on `athena`:**
+
+- `file julian-disc-a.img` identified an MS-DOS FAT12 boot sector (OEM `MSDOS5.0`), 2880 sectors, 18 sectors/track, and volume label **`STAR16`**.
+- `mdir -i julian-disc-a.img ::` listed the root entries `NET/`, `MTCP/`, `BIN/`, and `COMMAND.COM`, with 88,576 bytes free.
+- `fsck.fat -vn julian-disc-a.img` completed without reporting errors: **42 files, 2674/2847 clusters**. `-n` prevented modification.
+- `mcopy -s -i julian-disc-a.img '::*' julian-floppy/` extracted the filesystem. In `julian-floppy/BIN`, `md5sum -c MD5SUM` reported **22/22 OK**, including `SPROCKET.EXE`, `TERM16.EXE`, and the other DOS tools. An initial `md5sum -c` attempt couldn't open the files because the checksum list used lowercase names while mtools extracted uppercase DOS 8.3 names; after accounting for filename case, every listed checksum matched.
+
+**Scope of validation:** This is an end-to-end **real floppy → BIOS INT 13h reads → DOS SPROCKET → 115200-baud serial link → Linux raw image → FAT12 extraction → file-content checksum** success. It verifies all sectors were captured without *reported* errors and the 22 listed files match the disk's checksum manifest. It is not an independent byte-for-byte comparison with a second physical read of the floppy, and the file hashes do not validate unused sectors or files outside the manifest. The `retries: 3` map field records the retry allowance, not observed failures. The 10:12 elapsed capture is greater than the wire-time estimate because the default request size is one sector and includes BIOS reads and request/response turnaround; no component-by-component timing was measured.
+
 ### Real hardware: P75 (`smokey`)
 
 Run on 2026-10-22: `smokey`, an IBM ThinkPad 755CX (Pentium 75), running DOS. Linked to `twintwist` (`/dev/ttyS0`) by a null-modem cable. Each run was `sprocket hello --baud <rate> --port /dev/ttyS0 --trace trace.log`: `HELLO`, three 1024-byte pings and `CLOSE`.
