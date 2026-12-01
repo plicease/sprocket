@@ -2,15 +2,27 @@
 //! Names for new images (`sprocket image --ask`): built from the machine's
 //! name, the disk's format or capacity, its volume serial number when it
 //! has one usable serial, and a description, as
-//! `MACHINE_FORMAT[_SERIAL][_DESCRIPTION].img`. For example
-//! `miles_1440k_1A2B-3C4D.img` or `julian_80m_dos-and-games.img`.
+//! `NAME-disc-FORMAT[-SERIAL][-DESCRIPTION].img`. For example
+//! `miles-disc-1440k-1A2B-3C4D.img` or `julian-disc-80mb-dos-and-games.img`.
 //!
 //! A disk with no usable serial (none at all, or several partitions, each
 //! with its own) has no serial in its name and must have a description, so
 //! that two such disks of one machine are not named alike.
 
 use super::map::{Naming, Origin};
-use crate::native::storage;
+use crate::native::storage::{self, Geometry};
+
+/// The conventional PC floppy formats by geometry, and their names.
+const FLOPPIES: [(u16, u8, u8, &str); 8] = [
+    (40, 1, 8, "160k"),
+    (40, 1, 9, "180k"),
+    (40, 2, 8, "320k"),
+    (40, 2, 9, "360k"),
+    (80, 2, 9, "720k"),
+    (80, 2, 15, "1200k"),
+    (80, 2, 18, "1440k"),
+    (80, 2, 36, "2880k"),
+];
 
 /// Longest machine name and description in a file name.
 const MAX_PART: usize = 40;
@@ -60,14 +72,34 @@ pub fn sanitize(text: &str) -> String {
     out.trim_matches(['-', '.']).to_string()
 }
 
-/// A disk's format or capacity for its name: kilobytes below 10 MB (a
-/// 1.44M floppy is `1440k`), else megabytes, rounded (`80m`).
-pub fn format(bytes: u64) -> String {
+/// A disk's format or capacity for its name, from the geometry it is
+/// imaged by (if any) and its size in bytes:
+///
+/// - a removable disk in a conventional PC floppy format: the format's
+///   name, such as `360k` or `1440k`;
+/// - a removable disk in any other geometry: the geometry, such as
+///   `80x2x21`, so that unusual formats are never named alike;
+/// - a removable disk without a geometry: its exact size in kilobytes;
+/// - a fixed disk: its capacity in megabytes (of 1,048,576 bytes), whole
+///   from 10 MB (`80mb`), to one decimal below (`2.9mb`).
+pub fn format(removable: bool, geometry: Option<Geometry>, bytes: u64) -> String {
     const MB: u64 = 1024 * 1024;
-    if bytes < 10 * MB {
-        format!("{}k", bytes.div_ceil(1024))
+    if removable {
+        return match geometry {
+            Some(g) => FLOPPIES
+                .iter()
+                .find(|f| (f.0, f.1, f.2) == (g.cylinders, g.heads, g.sectors))
+                .map_or_else(
+                    || format!("{}x{}x{}", g.cylinders, g.heads, g.sectors),
+                    |f| f.3.to_string(),
+                ),
+            None => format!("{}k", bytes.div_ceil(1024)),
+        };
+    }
+    if bytes >= 10 * MB {
+        format!("{}mb", (bytes + MB / 2) / MB)
     } else {
-        format!("{}m", (bytes + MB / 2) / MB)
+        format!("{:.1}mb", bytes as f64 / MB as f64)
     }
 }
 
@@ -112,15 +144,19 @@ impl Parts {
         Ok(())
     }
 
-    /// The file name: `MACHINE_FORMAT[_SERIAL][_DESCRIPTION].img`.
+    /// The file name: `NAME-disc-FORMAT[-SERIAL][-DESCRIPTION].img`.
     pub fn file_name(&self) -> String {
-        let mut parts = vec![sanitize(&self.machine), self.format.clone()];
+        let mut parts = vec![
+            sanitize(&self.machine),
+            "disc".to_string(),
+            self.format.clone(),
+        ];
         parts.extend(self.serial.map(storage::format_serial));
         let description = sanitize(&self.description);
         if !description.is_empty() {
             parts.push(description);
         }
-        format!("{}.img", parts.join("_"))
+        format!("{}.img", parts.join("-"))
     }
 
     /// The record of these parts kept in the map and manifest.
@@ -145,7 +181,7 @@ mod tests {
         Parts {
             machine: "Miles".to_string(),
             machine_from: Origin::Advertised,
-            format: format(1_474_560),
+            format: "1440k".to_string(),
             serial,
             serial_from: serial.map(|_| Origin::Advertised),
             description: description.to_string(),
@@ -163,14 +199,33 @@ mod tests {
         assert_eq!(sanitize(&"x".repeat(60)).len(), 40);
     }
 
+    fn chs(cylinders: u16, heads: u8, sectors: u8) -> Option<Geometry> {
+        Some(Geometry {
+            cylinders,
+            heads,
+            sectors,
+            first_sector: 1,
+        })
+    }
+
     #[test]
     fn formats_and_capacities() {
-        assert_eq!(format(368_640), "360k");
-        assert_eq!(format(737_280), "720k");
-        assert_eq!(format(1_228_800), "1200k");
-        assert_eq!(format(1_474_560), "1440k");
-        assert_eq!(format(83_675_136), "80m");
-        assert_eq!(format(21_307_392), "20m");
+        let floppy =
+            |g: Option<Geometry>| format(true, g, g.map_or(0, |g| u64::from(g.units()) * 512));
+        assert_eq!(floppy(chs(40, 2, 9)), "360k");
+        assert_eq!(floppy(chs(80, 2, 9)), "720k");
+        assert_eq!(floppy(chs(80, 2, 15)), "1200k");
+        assert_eq!(floppy(chs(80, 2, 18)), "1440k");
+        assert_eq!(floppy(chs(40, 1, 8)), "160k");
+        assert_eq!(floppy(chs(80, 2, 36)), "2880k");
+        // The same capacity in other geometries is not named as a format.
+        assert_eq!(floppy(chs(40, 2, 18)), "40x2x18");
+        assert_eq!(floppy(chs(80, 2, 21)), "80x2x21");
+        assert_eq!(floppy(chs(82, 2, 18)), "82x2x18");
+        assert_eq!(format(true, None, 1_474_560), "1440k");
+        assert_eq!(format(false, None, 83_675_136), "80mb");
+        assert_eq!(format(false, chs(615, 4, 17), 21_411_840), "20mb");
+        assert_eq!(format(false, None, 3_063_808), "2.9mb");
     }
 
     #[test]
@@ -197,17 +252,21 @@ mod tests {
     fn names_are_predictable() {
         let with_serial = parts(Some(0x1A2B_3C4D), "");
         assert_eq!(with_serial.check(), Ok(()));
-        assert_eq!(with_serial.file_name(), "miles_1440k_1A2B-3C4D.img");
+        assert_eq!(with_serial.file_name(), "miles-disc-1440k-1A2B-3C4D.img");
         assert_eq!(
             parts(Some(0x1A2B_3C4D), "Disk 1 of 3").file_name(),
-            "miles_1440k_1A2B-3C4D_disk-1-of-3.img"
+            "miles-disc-1440k-1A2B-3C4D-disk-1-of-3.img"
         );
         // Without a serial, a description is required.
         assert!(parts(None, "").check().is_err());
         assert!(parts(None, " !! ").check().is_err());
         let games = parts(None, "Games");
         assert_eq!(games.check(), Ok(()));
-        assert_eq!(games.file_name(), "miles_1440k_games.img");
+        assert_eq!(games.file_name(), "miles-disc-1440k-games.img");
+        let mut julian = parts(None, "DOS and Games");
+        julian.machine = "julian".to_string();
+        julian.format = "80mb".to_string();
+        assert_eq!(julian.file_name(), "julian-disc-80mb-dos-and-games.img");
         let mut nameless = parts(Some(1), "");
         nameless.machine = "?".to_string();
         assert!(nameless.check().is_err());

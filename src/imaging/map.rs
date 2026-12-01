@@ -182,7 +182,7 @@ pub enum Origin {
 pub struct Naming {
     pub machine: String,
     pub machine_from: Origin,
-    /// The disk's format or capacity, such as `1440k` or `80m`.
+    /// The disk's format or capacity, such as `1440k`, `80x2x21` or `80mb`.
     pub format: String,
     /// The volume serial number, as DOS shows it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -627,7 +627,7 @@ mod tests {
         map.naming = Some(Naming {
             machine: "miles".to_string(),
             machine_from: Origin::Advertised,
-            format: "80m".to_string(),
+            format: "80mb".to_string(),
             serial: None,
             serial_from: None,
             description: Some("games".to_string()),

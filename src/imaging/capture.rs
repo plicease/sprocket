@@ -1206,12 +1206,12 @@ mod tests {
     #[test]
     fn identity_and_naming_are_recorded() {
         let tmp = tempfile::tempdir().unwrap();
-        let image = tmp.path().join("miles_80m_games.img");
+        let image = tmp.path().join("miles-disc-80mb-games.img");
         let disk = Arc::new(MemoryDisk::new(50, 512, None).with_volumes(&[0x1A2B_3C4D, 0]));
         let naming = map::Naming {
             machine: "miles".to_string(),
             machine_from: map::Origin::Advertised,
-            format: "80m".to_string(),
+            format: "80mb".to_string(),
             serial: None,
             serial_from: None,
             description: Some("games".to_string()),

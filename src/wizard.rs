@@ -162,7 +162,11 @@ pub fn plan(
         return Ok(None);
     };
     let units = geometry.map_or(u64::from(d.unit_count), |g| u64::from(g.units()));
-    let format = naming::format(units * u64::from(d.unit_size));
+    let format = naming::format(
+        d.kind == storage::DiskKind::Removable,
+        geometry.or(d.geometry.filter(|_| d.chs())),
+        units * u64::from(d.unit_size),
+    );
 
     let Some((machine, machine_from)) = machine(p, listed.client.name.as_deref())? else {
         return Ok(None);
@@ -468,7 +472,7 @@ mod tests {
         let l = listed(Some("miles"), vec![floppy(Some(&[0x1A2B_3C4D]))]);
         // Disk, probed geometry, optional description, then yes.
         let (plan, out) = typed("\r\r\ry\r", &settings(), &l, tmp.path());
-        assert_eq!(file(&plan), "miles_1440k_1A2B-3C4D.img");
+        assert_eq!(file(&plan), "miles-disc-1440k-1A2B-3C4D.img");
         let plan = plan.unwrap();
         assert_eq!((plan.device, plan.geometry), (0, None));
         assert_eq!(plan.parts.machine_from, Origin::Advertised);
@@ -478,7 +482,7 @@ mod tests {
         // The proposed path is shown before anything starts.
         assert!(out.contains(&format!(
             "into {}",
-            tmp.path().join("miles_1440k_1A2B-3C4D.img").display()
+            tmp.path().join("miles-disc-1440k-1A2B-3C4D.img").display()
         )));
     }
 
@@ -492,7 +496,7 @@ mod tests {
         // Right to the hard disk; an empty description is refused.
         let keys = format!("{RIGHT}\r\rDOS & Games\ry\r");
         let (plan, out) = typed(&keys, &settings(), &l, tmp.path());
-        assert_eq!(file(&plan), "julian_80m_dos-games.img");
+        assert_eq!(file(&plan), "julian-disc-80mb-dos-games.img");
         assert!(out.contains("none in the name, as it has more than one partition"));
         assert!(
             out.contains("Not usable: a disk without a usable serial number needs a description.")
@@ -506,7 +510,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let l = listed(Some("miles"), vec![floppy(Some(&[0]))]);
         let (plan, out) = typed("\r\rboot disk\ry\r", &settings(), &l, tmp.path());
-        assert_eq!(file(&plan), "miles_1440k_boot-disk.img");
+        assert_eq!(file(&plan), "miles-disc-1440k-boot-disk.img");
         assert!(out.contains("as its volume has no serial number"));
         assert!(out.contains("Description (required"));
     }
@@ -518,7 +522,7 @@ mod tests {
         let l = listed(None, vec![fixed(None)]);
         let keys = "\r?\rMiles PC\rnot-hex\r1a2b3c4d\r\ry\r";
         let (plan, out) = typed(keys, &settings(), &l, tmp.path());
-        assert_eq!(file(&plan), "miles-pc_80m_1A2B-3C4D.img");
+        assert_eq!(file(&plan), "miles-pc-disc-80mb-1A2B-3C4D.img");
         assert!(out.contains("The name needs a letter or digit."));
         assert!(out.contains("Not a volume serial number: \"not-hex\""));
         let parts = plan.unwrap().parts;
@@ -530,18 +534,22 @@ mod tests {
         // No serial typed: a description is required.
         let keys = "\rmiles\r\r\rspare\ry\r";
         let (plan, _) = typed(keys, &settings(), &l, tmp.path());
-        assert_eq!(file(&plan), "miles_80m_spare.img");
+        assert_eq!(file(&plan), "miles-disc-80mb-spare.img");
     }
 
     #[test]
     fn existing_images_are_not_reused() {
         let tmp = tempfile::tempdir().unwrap();
         let l = listed(Some("miles"), vec![floppy(Some(&[0x1A2B_3C4D]))]);
-        std::fs::write(tmp.path().join("miles_1440k_1A2B-3C4D.img"), b"").unwrap();
+        std::fs::write(tmp.path().join("miles-disc-1440k-1A2B-3C4D.img"), b"").unwrap();
         // Only a map, from a capture whose image was moved away.
-        std::fs::write(tmp.path().join("miles_1440k_1A2B-3C4D_disk-2.img.map"), b"").unwrap();
+        std::fs::write(
+            tmp.path().join("miles-disc-1440k-1A2B-3C4D-disk-2.img.map"),
+            b"",
+        )
+        .unwrap();
         let (plan, out) = typed("\r\r\rdisk 2\rdisk 3\ry\r", &settings(), &l, tmp.path());
-        assert_eq!(file(&plan), "miles_1440k_1A2B-3C4D_disk-3.img");
+        assert_eq!(file(&plan), "miles-disc-1440k-1A2B-3C4D-disk-3.img");
         assert_eq!(
             out.matches("already exists, and is not a new image")
                 .count(),
@@ -556,7 +564,7 @@ mod tests {
         let l = listed(Some("miles"), vec![floppy(Some(&[7]))]);
         // Too large for the drive, then not understood, then 720K.
         let (plan, out) = typed("\r80/2/36\rbig\r720\r\ry\r", &settings(), &l, tmp.path());
-        assert_eq!(file(&plan), "miles_720k_0000-0007.img");
+        assert_eq!(file(&plan), "miles-disc-720k-0000-0007.img");
         assert_eq!(plan.unwrap().geometry.unwrap().units(), 1440);
         assert!(out.contains("does not fit the drive's geometry, 80/2/18"));
         assert!(out.contains("Not understood: \"big\""));
@@ -567,7 +575,7 @@ mod tests {
             ..settings()
         };
         let (plan, out) = typed("\r\ry\r", &given, &l, tmp.path());
-        assert_eq!(file(&plan), "miles_360k_0000-0007.img");
+        assert_eq!(file(&plan), "miles-disc-360k-0000-0007.img");
         assert!(!out.contains("was probed"));
     }
 
@@ -581,7 +589,7 @@ mod tests {
             ..settings()
         };
         let (plan, out) = typed("\ry\r", &given, &l, tmp.path());
-        assert_eq!(file(&plan), "miles_80m_0000-0009.img");
+        assert_eq!(file(&plan), "miles-disc-80mb-0000-0009.img");
         assert!(out.contains("Disk: device 1: BIOS 80 fixed 79.8M"));
         // The choice is brief, with what tells disks apart.
         assert_eq!(disk_choice(&l.devices[0]), "0: BIOS 00 (A:) 1.44M, 1.4 MB");
