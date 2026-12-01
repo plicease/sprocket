@@ -132,6 +132,7 @@ pub fn resume(mut args: ImageArgs) -> anyhow::Result<()> {
         device: source.device,
         recover: pick.recover,
         strict: true,
+        expect: Some(chosen.expected.clone()),
         session: sprocket::native::session::Options {
             previous_session: Some(listed.session),
             ..options
@@ -944,6 +945,10 @@ mod tests {
             paths: capture::Paths::new(Path::new(name)),
             counts: map.counts(),
             recoverable: map.recoverable(),
+            expected: capture::Expected {
+                map_sha256: String::new(),
+                image_len: 0,
+            },
             map,
         }
     }

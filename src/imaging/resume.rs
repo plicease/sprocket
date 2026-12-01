@@ -16,7 +16,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::capture::Paths;
+use super::capture::{Expected, Paths};
+use super::manifest;
 use super::map::{Counts, Host, Map};
 use super::reads::Log;
 
@@ -30,6 +31,9 @@ pub struct Candidate {
     pub counts: Counts,
     /// Units a recovery pass would reread.
     pub recoverable: u64,
+    /// The map and image as judged, for the capture to check that they
+    /// have not changed since.
+    pub expected: Expected,
 }
 
 /// What a directory holds.
@@ -114,8 +118,11 @@ fn judge(paths: Paths) -> Judged {
         Ok(_) => return refuse(format!("{} is not a regular file", paths.map.display())),
         Err(e) => return refuse(format!("{}: {e}", paths.map.display())),
     }
-    let map = match Map::load(&paths.map) {
-        Ok(map) => map,
+    let loaded = fs::read(&paths.map)
+        .map_err(super::map::LoadError::Io)
+        .and_then(|bytes| Ok((Map::from_bytes(&bytes)?, manifest::sha256(&bytes))));
+    let (map, map_sha256) = match loaded {
+        Ok(loaded) => loaded,
         Err(e) => {
             return refuse(format!(
                 "{} ({e}); it is left as it is",
@@ -189,6 +196,10 @@ fn judge(paths: Paths) -> Judged {
             map,
             counts,
             recoverable,
+            expected: Expected {
+                map_sha256,
+                image_len,
+            },
         }),
         warning,
     )
@@ -340,6 +351,13 @@ mod tests {
             line(2)
         );
         assert!(line(3).ends_with(": 40 of 100 units (40%)"), "{}", line(3));
+        // What was judged, to check against when resuming.
+        let c = &found.candidates[3];
+        assert_eq!(c.expected.image_len, 100 * 512);
+        assert_eq!(
+            c.expected.map_sha256,
+            manifest::sha256(&fs::read(&c.paths.map).unwrap())
+        );
         let work = |i: usize| {
             let c = &found.candidates[i];
             (c.counts.missing, c.recoverable)

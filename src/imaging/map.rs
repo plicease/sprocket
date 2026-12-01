@@ -448,9 +448,13 @@ impl Map {
     }
 
     pub fn load(path: &Path) -> Result<Self, LoadError> {
-        let bytes = fs::read(path).map_err(LoadError::Io)?;
+        Self::from_bytes(&fs::read(path).map_err(LoadError::Io)?)
+    }
+
+    /// A map from the bytes of its file, checked as [`Map::load`] does.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, LoadError> {
         let invalid = |why: &str| LoadError::Invalid(why.to_string());
-        let text = std::str::from_utf8(&bytes).map_err(|_| invalid("not text"))?;
+        let text = std::str::from_utf8(bytes).map_err(|_| invalid("not text"))?;
         let (json, trailer) = text
             .trim_end_matches('\n')
             .rsplit_once('\n')

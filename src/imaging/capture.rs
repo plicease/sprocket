@@ -18,7 +18,7 @@
 //! and the failure is recorded beside it, making it suspect.
 
 use std::fmt;
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -56,6 +56,9 @@ pub struct Options {
     pub naming: Option<map::Naming>,
     /// Only start a new image: refuse to resume one that has a map.
     pub new_only: bool,
+    /// For a strict resume: the image as it was chosen. A map or image
+    /// that has changed since is refused before anything is written.
+    pub expect: Option<Expected>,
     /// Only resume, and only an image whose machine and disk are verified
     /// (`image --resume`): the server must advertise the name recorded in
     /// the map, the disk must report the same kind, drive and volumes,
@@ -86,6 +89,7 @@ impl Default for Options {
             naming: None,
             new_only: false,
             strict: false,
+            expect: None,
             sync_every: Duration::from_secs(2),
             reconnects: 3,
             session: session::Options::default(),
@@ -93,6 +97,14 @@ impl Default for Options {
             halt_after: None,
         }
     }
+}
+
+/// An image as it was chosen to be resumed: the hash of its map's file,
+/// byte for byte, and its image's length.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Expected {
+    pub map_sha256: String,
+    pub image_len: u64,
 }
 
 /// The files of one image.
@@ -342,10 +354,27 @@ pub fn capture(
     {
         return Err(Error::NotNew(path));
     }
-    let mut existing = existing_map(&paths)?;
+    let existing = existing_map(&paths)?;
     if options.strict && existing.is_none() {
         return Err(Error::NotResumable(paths.map.clone()));
     }
+    if let (Some(expected), Some((_, map_sha256))) = (&options.expect, &existing) {
+        if *map_sha256 != expected.map_sha256 {
+            return Err(Error::Unverified(format!(
+                "{} has changed since the image was chosen",
+                paths.map.display()
+            )));
+        }
+        let len = fs::symlink_metadata(&paths.image)?.len();
+        if len != expected.image_len {
+            return Err(Error::Unverified(format!(
+                "{} is {len} bytes, not the {} it was when chosen",
+                paths.image.display(),
+                expected.image_len
+            )));
+        }
+    }
+    let mut existing = existing.map(|(map, _)| map);
     let mut capture: Option<Capture> = None;
     let mut previous_session = None;
     let mut lost = 0;
@@ -397,12 +426,16 @@ pub fn capture(
     }
 }
 
-/// The map to resume from: `None` for a new image. An image without a map
+/// The map to resume from, with the hash of its file: `None` for a new
+/// image. An image without a map
 /// is refused, and so is a map that does not load: the image may hold
 /// units that cannot be read again, and nothing says which.
-fn existing_map(paths: &Paths) -> Result<Option<Map>, Error> {
-    match Map::load(&paths.map) {
-        Ok(map) => Ok(Some(map)),
+fn existing_map(paths: &Paths) -> Result<Option<(Map, String)>, Error> {
+    let loaded = std::fs::read(&paths.map)
+        .map_err(LoadError::Io)
+        .and_then(|bytes| Ok((Map::from_bytes(&bytes)?, manifest::sha256(&bytes))));
+    match loaded {
+        Ok(found) => Ok(Some(found)),
         Err(LoadError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
             // A new image: none of its files may exist yet.
             match paths.existing().into_iter().next() {
@@ -1921,6 +1954,57 @@ mod tests {
         let at_restart = at_restart.expect("the link was restarted");
         assert_eq!(snapshot(&image), at_restart);
         assert!(!Paths::new(&image).manifest.exists());
+    }
+
+    #[test]
+    fn a_strict_resume_refuses_what_changed_since_it_was_chosen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("disk.img");
+        let disk = Arc::new(MemoryDisk::new(100, 512, None));
+        interrupted(&disk, &image, Some("miles"));
+        let chosen = || {
+            let found = super::super::resume::find(tmp.path()).unwrap();
+            Options {
+                expect: Some(found.candidates[0].expected.clone()),
+                ..strict()
+            }
+        };
+        let paths = Paths::new(&image);
+
+        // The map replaced by another, valid, one after the choice.
+        let opts = chosen();
+        let mut map = Map::load(&paths.map).unwrap();
+        map.set(0, 1, Entry::MISSING);
+        map.save(&paths.map).unwrap();
+        let before = snapshot(&image);
+        let (result, _) = run_named(&disk, &image, &opts, Some("miles"));
+        assert!(
+            matches!(&result, Err(Error::Unverified(why)) if why.contains("has changed since")),
+            "{result:?}"
+        );
+        assert_eq!(snapshot(&image), before);
+
+        // The image's length changed after the choice.
+        let opts = chosen();
+        let len = fs::metadata(&image).unwrap().len();
+        OpenOptions::new()
+            .write(true)
+            .open(&image)
+            .unwrap()
+            .set_len(len - 512)
+            .unwrap();
+        let before = snapshot(&image);
+        let (result, _) = run_named(&disk, &image, &opts, Some("miles"));
+        assert!(
+            matches!(&result, Err(Error::Unverified(why)) if why.contains("not the")),
+            "{result:?}"
+        );
+        assert_eq!(snapshot(&image), before);
+
+        // As chosen: it resumes.
+        let (result, _) = run_named(&disk, &image, &chosen(), Some("miles"));
+        assert!(result.unwrap().complete);
+        assert_eq!(fs::read(&image).unwrap(), disk.image());
     }
 
     #[test]
