@@ -109,7 +109,7 @@ impl Disk for ImageDisk {
             Unit::Failed { .. } => None,
         };
         let meta = scan_volumes(self.kind == DiskKind::Removable, &mut read)
-            .map(|serials| volumes_meta(&serials))
+            .map(|volumes| volumes_meta(&volumes))
             .into_iter()
             .collect();
         Descriptor {
@@ -169,6 +169,8 @@ pub(crate) mod memory {
         Data(u32),
     }
 
+    use super::super::storage::Volumes;
+
     /// A disk in memory whose unit `n` holds `n` stamped into every 4
     /// bytes, so that misplaced units show.
     #[derive(Debug)]
@@ -182,8 +184,8 @@ pub(crate) mod memory {
         pub seed: u32,
         /// The drive's geometry, reported in `meta` as a DOS client does.
         pub drive: Option<Geometry>,
-        /// Volume serial numbers, reported in `meta` as a DOS client does.
-        pub volumes: Option<Vec<u32>>,
+        /// Volumes, reported in `meta` as a DOS client does.
+        pub volumes: Option<Volumes>,
         faults: Mutex<HashMap<u32, Fault>>,
         /// Every unit read, in order, including failed attempts.
         pub reads: Mutex<Vec<u32>>,
@@ -216,8 +218,8 @@ pub(crate) mod memory {
             self
         }
 
-        pub fn with_volumes(mut self, serials: &[u32]) -> Self {
-            self.volumes = Some(serials.to_vec());
+        pub fn with_volumes(mut self, volumes: Volumes) -> Self {
+            self.volumes = Some(volumes);
             self
         }
 
@@ -277,8 +279,8 @@ pub(crate) mod memory {
                         let c = g.cylinders.to_le_bytes();
                         meta.push((META_DRIVE_GEOMETRY, vec![c[0], c[1], g.heads, g.sectors]));
                     }
-                    if let Some(serials) = &self.volumes {
-                        meta.push(volumes_meta(serials));
+                    if let Some(volumes) = &self.volumes {
+                        meta.push(volumes_meta(volumes));
                     }
                     meta
                 },
@@ -352,6 +354,7 @@ pub(crate) mod memory {
 
 #[cfg(test)]
 mod tests {
+    use super::super::storage::Volumes;
     use super::memory::Fault;
     use super::*;
 
@@ -369,7 +372,7 @@ mod tests {
         assert_eq!(d.label, "disk.img 360K");
         assert!(d.chs());
         // Sector 0 is no boot sector: one volume, without a serial.
-        assert_eq!(d.volumes(), Some(vec![0]));
+        assert_eq!(d.volumes(), Some(Volumes::new(&[0])));
         assert_eq!(
             disk.read(3, 0),
             Unit::Read {
@@ -388,7 +391,7 @@ mod tests {
         data[..512].copy_from_slice(&boot_sector(0x1A2B_3C4D));
         std::fs::write(&floppy, &data).unwrap();
         let d = ImageDisk::open(&floppy, None).unwrap().describe();
-        assert_eq!(d.volumes(), Some(vec![0x1A2B_3C4D]));
+        assert_eq!(d.volumes(), Some(Volumes::new(&[0x1A2B_3C4D])));
 
         let hard = tmp.path().join("c.img");
         let mut data = vec![0; 512 * 200];
@@ -397,7 +400,7 @@ mod tests {
         data[130 * 512..131 * 512].copy_from_slice(&boot_sector(6));
         std::fs::write(&hard, &data).unwrap();
         let d = ImageDisk::open(&hard, None).unwrap().describe();
-        assert_eq!(d.volumes(), Some(vec![5, 6]));
+        assert_eq!(d.volumes(), Some(Volumes::new(&[5, 6])));
     }
 
     #[test]

@@ -246,6 +246,7 @@ mod tests {
             client_version: "0.3.0".to_string(),
             host: super::super::map::Host::from_name(Some("julian")),
             volumes: None,
+            extended_partition: false,
         };
         let mut map = Map::new(source, Mode::Raw);
         map.started = 1_792_713_600;

@@ -5,12 +5,13 @@
 //! `NAME-disc-FORMAT[-SERIAL][-DESCRIPTION].img`. For example
 //! `miles-disc-1440k-1A2B-3C4D.img` or `julian-disc-80mb-dos-and-games.img`.
 //!
-//! A disk with no usable serial (none at all, or several partitions, each
-//! with its own) has no serial in its name and must have a description, so
-//! that two such disks of one machine are not named alike.
+//! A disk with no usable serial (none at all, several partitions each with
+//! its own, or an extended partition that may hold more) has no serial in
+//! its name and must have a description, so that two such disks of one
+//! machine are not named alike.
 
 use super::map::{Naming, Origin};
-use crate::native::storage::{self, Geometry};
+use crate::native::storage::{self, Geometry, Volumes};
 
 /// The conventional PC floppy formats by geometry, and their names.
 const FLOPPIES: [(u16, u8, u8, &str); 8] = [
@@ -40,13 +41,20 @@ pub enum Serial {
 
 impl Serial {
     /// Judge the volumes a server reported (`None` if it did not).
-    pub fn of(volumes: Option<&[u32]>) -> Self {
-        match volumes {
-            None => Serial::Unknown,
-            Some([]) => Serial::Unusable("no volume was found on it"),
-            Some([0]) => Serial::Unusable("its volume has no serial number"),
-            Some([serial]) => Serial::One(*serial),
-            Some(_) => Serial::Unusable("it has more than one partition"),
+    pub fn of(volumes: Option<&Volumes>) -> Self {
+        let Some(v) = volumes else {
+            return Serial::Unknown;
+        };
+        if v.extended {
+            // Its logical drives are not listed, so one serial cannot be
+            // said to name the disk.
+            return Serial::Unusable("it has an extended partition");
+        }
+        match v.serials[..] {
+            [] => Serial::Unusable("no volume was found on it"),
+            [0] => Serial::Unusable("its volume has no serial number"),
+            [serial] => Serial::One(serial),
+            _ => Serial::Unusable("it has more than one partition"),
         }
     }
 }
@@ -241,11 +249,26 @@ mod tests {
 
     #[test]
     fn serial_rules() {
+        let of = |serials: &[u32], extended: bool| {
+            Serial::of(Some(&Volumes {
+                serials: serials.to_vec(),
+                extended,
+            }))
+        };
         assert_eq!(Serial::of(None), Serial::Unknown);
-        assert_eq!(Serial::of(Some(&[7])), Serial::One(7));
-        assert!(matches!(Serial::of(Some(&[0])), Serial::Unusable(_)));
-        assert!(matches!(Serial::of(Some(&[])), Serial::Unusable(_)));
-        assert!(matches!(Serial::of(Some(&[7, 8])), Serial::Unusable(_)));
+        assert_eq!(of(&[7], false), Serial::One(7));
+        assert!(matches!(of(&[0], false), Serial::Unusable(_)));
+        assert!(matches!(of(&[], false), Serial::Unusable(_)));
+        assert!(matches!(of(&[7, 8], false), Serial::Unusable(_)));
+        // An extended partition, alone or beside a primary FAT volume.
+        assert_eq!(
+            of(&[], true),
+            Serial::Unusable("it has an extended partition")
+        );
+        assert_eq!(
+            of(&[7], true),
+            Serial::Unusable("it has an extended partition")
+        );
     }
 
     #[test]

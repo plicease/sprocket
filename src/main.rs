@@ -952,15 +952,8 @@ fn describe_disk(d: &native::storage::Descriptor) -> String {
             g.cylinders, g.heads, g.sectors
         ));
     }
-    match d.volumes().as_deref() {
-        None => {}
-        Some([]) => text.push_str(", no volumes"),
-        Some([0]) => text.push_str(", 1 volume without a serial number"),
-        Some([serial]) => text.push_str(&format!(
-            ", volume {}",
-            native::storage::format_serial(*serial)
-        )),
-        Some(v) => text.push_str(&format!(", {} partitions", v.len())),
+    if let Some(v) = d.volumes() {
+        text.push_str(&format!(", {}", v.summary()));
     }
     text
 }

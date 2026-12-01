@@ -162,10 +162,10 @@ static void test_list(void)
     n = request(MSG_STORAGE_LIST, NULL, 0, LIMIT);
     /* The floppy has one volume (with no serial, as its stamped sector 0
      * has no BIOS parameter block); the fixed disk none. */
-    CHECK(n == 1 + 2 * 26 + 17 + 13 + 7 + 3);
+    CHECK(n == 1 + 2 * 26 + 17 + 13 + 8 + 4);
     CHECK(out[0] == 2);
     p = out + 1;
-    CHECK(p[0] == 25 + 7 + 17);
+    CHECK(p[0] == 25 + 8 + 17);
     CHECK(p[1] == 0 && p[2] == 1 && p[3] == 0x02);
     CHECK(get16(p + 4) == 512);
     CHECK(get16(p + 6) == 720 && get16(p + 8) == 0);
@@ -173,8 +173,9 @@ static void test_list(void)
     CHECK(p[16] == 1 && p[17] == 1 && p[18] == 0x00);
     /* The drive's geometry, beside the probed medium's. */
     CHECK(p[19] == 2 && p[20] == 4 && get16(p + 21) == 80 && p[23] == 2 && p[24] == 15);
-    CHECK(p[15] == 9 + 7 && p[25] == 3 && p[26] == 5 && p[27] == 1 && get32(p + 28) == 0);
-    CHECK(p[32] == 17 && memcmp(p + 33, "BIOS 00 (A:) 360K", 17) == 0);
+    CHECK(p[15] == 9 + 8 && p[25] == 3 && p[26] == 6 && p[27] == 0 && p[28] == 1
+          && get32(p + 29) == 0);
+    CHECK(p[33] == 17 && memcmp(p + 34, "BIOS 00 (A:) 360K", 17) == 0);
     p += 1 + p[0];
     CHECK(p[1] == 1 && p[2] == 2);
     CHECK(get16(p + 6) == 6800);
@@ -195,8 +196,8 @@ static void test_list(void)
 }
 
 /* The second descriptor's volumes meta: returns its count, or -1 if it
- * has none, with the serials in serials. */
-static int fixed_volumes(uint32_t *serials)
+ * has none, with the serials in serials and the flags in *flags. */
+static int fixed_volumes(uint32_t *serials, uint8_t *flags)
 {
     const uint8_t *p;
     int i;
@@ -207,11 +208,12 @@ static int fixed_volumes(uint32_t *serials)
     if (p[15] == 9) {
         return -1;
     }
-    CHECK(p[25] == 3 && p[26] == 1 + 4 * p[27]);
-    for (i = 0; i < p[27]; i++) {
-        serials[i] = get32(p + 28 + 4 * i);
+    CHECK(p[25] == 3 && p[26] == 2 + 4 * p[28]);
+    *flags = p[27];
+    for (i = 0; i < p[28]; i++) {
+        serials[i] = get32(p + 29 + 4 * i);
     }
-    return p[27];
+    return p[28];
 }
 
 static void put_le32(uint8_t *p, uint32_t v)
@@ -240,6 +242,7 @@ static void test_volumes(void)
     static uint8_t mbr[DISK_SECTOR];
     static uint8_t boot[DISK_SECTOR];
     uint32_t serials[4];
+    uint8_t flags;
 
     /* One partition, at unit 17 (cylinder 0, head 1, sector 1). */
     memset(mbr, 0, sizeof mbr);
@@ -251,16 +254,21 @@ static void test_volumes(void)
     boot_sector(boot, 0x1A2B3C4DUL);
     fixed_sector0 = mbr;
     fixed_sector17 = boot;
-    CHECK(fixed_volumes(serials) == 1 && serials[0] == 0x1A2B3C4DUL);
+    CHECK(fixed_volumes(serials, &flags) == 1 && serials[0] == 0x1A2B3C4DUL && flags == 0);
 
-    /* A second, extended, partition: counted, with no serial. */
+    /* A second partition, extended: not a volume, only a flag. */
     mbr[462 + 4] = 0x05;
     put_le32(mbr + 462 + 8, 1000);
-    CHECK(fixed_volumes(serials) == 2 && serials[0] == 0x1A2B3C4DUL && serials[1] == 0);
+    CHECK(fixed_volumes(serials, &flags) == 1 && serials[0] == 0x1A2B3C4DUL && flags == 1);
+
+    /* A lone extended partition: no volumes, and the flag. */
+    mbr[446 + 4] = 0;
+    mbr[462 + 4] = 0x0F;
+    CHECK(fixed_volumes(serials, &flags) == 0 && flags == 1);
 
     /* No partition table: a disk formatted as one volume. */
     fixed_sector0 = boot;
-    CHECK(fixed_volumes(serials) == 1 && serials[0] == 0x1A2B3C4DUL);
+    CHECK(fixed_volumes(serials, &flags) == 1 && serials[0] == 0x1A2B3C4DUL && flags == 0);
 
     /* Sector 0 unreadable: no volumes meta at all. */
     fixed_sector0 = NULL;
@@ -270,7 +278,7 @@ static void test_volumes(void)
     bad.s = 1;
     bad.status = 0x04;
     bad.times = 255;
-    CHECK(fixed_volumes(serials) == -1);
+    CHECK(fixed_volumes(serials, &flags) == -1);
     bad.times = 0;
 }
 

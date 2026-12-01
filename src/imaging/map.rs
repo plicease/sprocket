@@ -127,6 +127,10 @@ pub struct Source {
     /// when the client did not report them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volumes: Option<Vec<Option<String>>>,
+    /// The disk has an extended partition, whose logical drives are not in
+    /// `volumes`: its layout is not fully known.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub extended_partition: bool,
 }
 
 /// The machine's identity as the server advertised it in `HELLO_REPLY`,
@@ -510,6 +514,7 @@ mod tests {
             client_version: "0.3.0".to_string(),
             host: Host::Unrecorded,
             volumes: None,
+            extended_partition: false,
         }
     }
 
@@ -624,6 +629,7 @@ mod tests {
 
         map.source.host = Host::from_name(Some("miles"));
         map.source.volumes = Some(vec![Some("1A2B-3C4D".to_string()), None]);
+        map.source.extended_partition = true;
         map.naming = Some(Naming {
             machine: "miles".to_string(),
             machine_from: Origin::Advertised,
@@ -636,7 +642,7 @@ mod tests {
         assert_eq!(Map::load(&path).unwrap(), map);
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains(r#""host":{"identity":"advertised","name":"miles"}"#));
-        assert!(text.contains(r#""volumes":["1A2B-3C4D",null]"#));
+        assert!(text.contains(r#""volumes":["1A2B-3C4D",null],"extended_partition":true"#));
         assert!(text.contains(r#""machine_from":"advertised""#));
 
         // A server that names nothing is unknown, not unrecorded.

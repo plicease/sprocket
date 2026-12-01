@@ -22,13 +22,50 @@ pub const META_BIOS_DRIVE: u8 = 1;
 /// sectors), within which CHS reads are accepted.
 pub const META_DRIVE_GEOMETRY: u8 = 2;
 
-/// DOS meta tag: the volumes found on the disk (`count` u8, then a
-/// `serial` u32 for each, 0 for a volume without one). A floppy has one
-/// volume, its boot sector's; a hard disk one per partition table entry in
-/// its master boot record. Absent when the client could not tell.
+/// DOS meta tag: the volumes found on the disk (`flags` u8, `count` u8,
+/// then a `serial` u32 for each, 0 for a volume without one). A floppy has
+/// one volume, its boot sector's; a hard disk one per primary partition in
+/// its master boot record. An extended partition is not a volume: it sets
+/// [`VOLUMES_EXTENDED`] instead, as it may hold any number of volumes that
+/// are not listed. Absent when the client could not tell.
 pub const META_VOLUMES: u8 = 3;
+/// [`META_VOLUMES`] flag: the disk has an extended partition, whose
+/// logical drives are not listed.
+pub const VOLUMES_EXTENDED: u8 = 1 << 0;
 /// Most volumes in [`META_VOLUMES`]: the primary partition table's entries.
 pub const MAX_VOLUMES: usize = 4;
+
+/// The volumes a client found on a disk ([`META_VOLUMES`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Volumes {
+    /// Each volume's serial number, 0 for one without.
+    pub serials: Vec<u32>,
+    /// An extended partition holds more volumes, not listed: the layout is
+    /// not fully known.
+    pub extended: bool,
+}
+
+impl Volumes {
+    pub fn new(serials: &[u32]) -> Self {
+        Self {
+            serials: serials.to_vec(),
+            extended: false,
+        }
+    }
+
+    /// A few words for a listing: `volume 1A2B-3C4D`, `2 partitions`, and
+    /// so on.
+    pub fn summary(&self) -> String {
+        match (&self.serials[..], self.extended) {
+            ([], true) => "an extended partition".to_string(),
+            (v, true) => format!("{} primary and an extended partition", v.len()),
+            ([], false) => "no volumes".to_string(),
+            ([0], false) => "no volume serial".to_string(),
+            ([serial], false) => format!("volume {}", format_serial(*serial)),
+            (v, false) => format!("{} partitions", v.len()),
+        }
+    }
+}
 
 /// Longest `meta` and `label` in a descriptor.
 pub const MAX_META: usize = 64;
@@ -167,23 +204,26 @@ impl Descriptor {
             })
     }
 
-    /// The volume serial numbers the client found on the disk, one per
-    /// volume (0 for none); `None` when it did not say.
-    pub fn volumes(&self) -> Option<Vec<u32>> {
+    /// The volumes the client found on the disk; `None` when it did not
+    /// say, or said something malformed.
+    pub fn volumes(&self) -> Option<Volumes> {
         let (_, v) = self.meta.iter().find(|(tag, _)| *tag == META_VOLUMES)?;
-        let (&count, serials) = v.split_first()?;
-        let count = usize::from(count);
+        let [flags, count, serials @ ..] = &v[..] else {
+            return None;
+        };
+        let count = usize::from(*count);
         if count > MAX_VOLUMES || serials.len() != count * 4 {
             return None;
         }
-        Some(
-            serials
+        Some(Volumes {
+            serials: serials
                 .as_chunks::<4>()
                 .0
                 .iter()
                 .map(|&s| u32::from_le_bytes(s))
                 .collect(),
-        )
+            extended: flags & VOLUMES_EXTENDED != 0,
+        })
     }
 
     /// Append the length-prefixed encoding to `out`.
@@ -270,10 +310,15 @@ impl Descriptor {
     }
 }
 
-/// The [`META_VOLUMES`] entry for these serial numbers.
-pub fn volumes_meta(serials: &[u32]) -> (u8, Vec<u8>) {
-    let serials = &serials[..serials.len().min(MAX_VOLUMES)];
-    let mut value = vec![serials.len() as u8];
+/// The [`META_VOLUMES`] entry for these volumes.
+pub fn volumes_meta(volumes: &Volumes) -> (u8, Vec<u8>) {
+    let serials = &volumes.serials[..volumes.serials.len().min(MAX_VOLUMES)];
+    let flags = if volumes.extended {
+        VOLUMES_EXTENDED
+    } else {
+        0
+    };
+    let mut value = vec![flags, serials.len() as u8];
     for s in serials {
         value.extend_from_slice(&s.to_le_bytes());
     }
@@ -308,39 +353,40 @@ const EXTENDED: [u8; 3] = [0x05, 0x0F, 0x85];
 
 /// Find the volumes on a disk, as a DOS client reports them in
 /// [`META_VOLUMES`], reading 512-byte linear units with `read`. A removable
-/// disk is one volume; a fixed disk has a volume per entry of its master
-/// boot record's partition table, with extended partitions counted but
-/// not followed (they have no serial number of their own). `None` when
-/// unit 0 cannot be read.
+/// disk is one volume; a fixed disk has a volume per primary partition in
+/// its master boot record. An extended partition is not followed: it is
+/// not a volume, and only flags that there are more. `None` when unit 0
+/// cannot be read.
 pub fn scan_volumes(
     removable: bool,
     read: &mut dyn FnMut(u32) -> Option<Vec<u8>>,
-) -> Option<Vec<u32>> {
+) -> Option<Volumes> {
     let first = read(0).filter(|s| s.len() >= 512)?;
     if removable {
-        return Some(vec![boot_serial(&first)]);
+        return Some(Volumes::new(&[boot_serial(&first)]));
     }
     if first[510..512] != [0x55, 0xAA] {
-        return Some(Vec::new());
+        return Some(Volumes::default());
     }
     let entries: Vec<&[u8; 16]> = first[446..510].as_chunks::<16>().0.iter().collect();
     let table = entries.iter().all(|e| e[0] == 0 || e[0] == 0x80);
     let used: Vec<&[u8; 16]> = entries.into_iter().filter(|e| e[4] != 0).collect();
     if !table || (used.is_empty() && boot_sector_like(&first)) {
         // Not a partition table: a disk formatted as one volume.
-        return Some(vec![boot_serial(&first)]);
+        return Some(Volumes::new(&[boot_serial(&first)]));
     }
-    Some(
-        used.iter()
-            .map(|e| {
-                let start = u32::from_le_bytes([e[8], e[9], e[10], e[11]]);
-                if EXTENDED.contains(&e[4]) || start == 0 {
-                    return 0;
-                }
-                read(start).map_or(0, |s| boot_serial(&s))
+    let (extended, primary): (Vec<&[u8; 16]>, Vec<&[u8; 16]>) =
+        used.into_iter().partition(|e| EXTENDED.contains(&e[4]));
+    Some(Volumes {
+        serials: primary
+            .iter()
+            .map(|e| match u32::from_le_bytes([e[8], e[9], e[10], e[11]]) {
+                0 => 0,
+                start => read(start).map_or(0, |s| boot_serial(&s)),
             })
             .collect(),
-    )
+        extended: !extended.is_empty(),
+    })
 }
 
 /// A volume serial number as DOS shows it: `1A2B-3C4D`.
@@ -595,39 +641,58 @@ pub(crate) mod tests {
         let disk = |units: Vec<(u32, Vec<u8>)>| {
             move |unit: u32| units.iter().find(|u| u.0 == unit).map(|u| u.1.clone())
         };
+        let primary = |serials: &[u32]| Some(Volumes::new(serials));
+        let extended = |serials: &[u32]| {
+            Some(Volumes {
+                serials: serials.to_vec(),
+                extended: true,
+            })
+        };
         // A floppy is its own volume.
         let mut read = disk(vec![(0, boot_sector(7))]);
-        assert_eq!(scan_volumes(true, &mut read), Some(vec![7]));
-        // A hard disk: one per partition; extended ones have no serial.
+        assert_eq!(scan_volumes(true, &mut read), primary(&[7]));
+        // A hard disk: one per primary partition.
         let mut read = disk(vec![(0, mbr(&[(0x06, 63)])), (63, boot_sector(9))]);
-        assert_eq!(scan_volumes(false, &mut read), Some(vec![9]));
+        assert_eq!(scan_volumes(false, &mut read), primary(&[9]));
+        // An extended partition is no volume, only a flag.
         let mut read = disk(vec![
             (0, mbr(&[(0x06, 63), (0x05, 1000)])),
             (63, boot_sector(9)),
         ]);
-        assert_eq!(scan_volumes(false, &mut read), Some(vec![9, 0]));
+        assert_eq!(scan_volumes(false, &mut read), extended(&[9]));
+        for kind in [0x05, 0x0F, 0x85] {
+            let mut read = disk(vec![(0, mbr(&[(kind, 63)])), (63, boot_sector(9))]);
+            assert_eq!(scan_volumes(false, &mut read), extended(&[]), "{kind:#x}");
+        }
         // An unreadable partition boot sector has no serial.
         let mut read = disk(vec![(0, mbr(&[(0x06, 63)]))]);
-        assert_eq!(scan_volumes(false, &mut read), Some(vec![0]));
+        assert_eq!(scan_volumes(false, &mut read), primary(&[0]));
         // No partition table: blank, or formatted as one volume.
         let mut read = disk(vec![(0, vec![0; 512])]);
-        assert_eq!(scan_volumes(false, &mut read), Some(vec![]));
+        assert_eq!(scan_volumes(false, &mut read), primary(&[]));
         let mut read = disk(vec![(0, boot_sector(5))]);
-        assert_eq!(scan_volumes(false, &mut read), Some(vec![5]));
+        assert_eq!(scan_volumes(false, &mut read), primary(&[5]));
         // Unit 0 unreadable: unknown.
         let mut read = disk(vec![]);
         assert_eq!(scan_volumes(true, &mut read), None);
 
         let mut d = floppy();
         assert_eq!(d.volumes(), None);
-        d.meta.push(volumes_meta(&[0x1234_5678, 0]));
-        assert_eq!(d.volumes(), Some(vec![0x1234_5678, 0]));
+        let v = Volumes {
+            serials: vec![0x1234_5678, 0],
+            extended: true,
+        };
+        d.meta.push(volumes_meta(&v));
+        assert_eq!(d.meta.last().unwrap().1[..2], [1, 2]);
+        assert_eq!(d.volumes().as_ref(), Some(&v));
         let mut wire = Vec::new();
         d.encode(&mut wire);
         let back = decode_list(&[&[1u8][..], &wire].concat()).unwrap();
-        assert_eq!(back[0].volumes(), Some(vec![0x1234_5678, 0]));
+        assert_eq!(back[0].volumes(), Some(v));
         // A malformed entry says nothing.
         d.meta.last_mut().unwrap().1.pop();
+        assert_eq!(d.volumes(), None);
+        d.meta.last_mut().unwrap().1 = vec![0];
         assert_eq!(d.volumes(), None);
     }
 

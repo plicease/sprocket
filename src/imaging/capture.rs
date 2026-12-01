@@ -448,12 +448,13 @@ fn source_of(
         client_platform: client.platform.to_string(),
         client_version: client.version.clone(),
         host: map::Host::from_name(client.name.as_deref()),
-        volumes: reported.volumes().map(|serials| {
-            serials
+        volumes: reported.volumes().map(|v| {
+            v.serials
                 .into_iter()
                 .map(|s| (s != 0).then(|| storage::format_serial(s)))
                 .collect()
         }),
+        extended_partition: reported.volumes().is_some_and(|v| v.extended),
     }
 }
 
@@ -1099,7 +1100,7 @@ mod tests {
     use crate::native::disk::memory::Fault;
     use crate::native::disk::{Disk, MemoryDisk};
     use crate::native::server;
-    use crate::native::storage::Geometry;
+    use crate::native::storage::{Geometry, Volumes};
     use crate::transport::{MemoryTransport, memory_pair};
 
     /// A server offering `disk` on the far end of the returned transport,
@@ -1207,7 +1208,10 @@ mod tests {
     fn identity_and_naming_are_recorded() {
         let tmp = tempfile::tempdir().unwrap();
         let image = tmp.path().join("miles-disc-80mb-games.img");
-        let disk = Arc::new(MemoryDisk::new(50, 512, None).with_volumes(&[0x1A2B_3C4D, 0]));
+        let disk = Arc::new(MemoryDisk::new(50, 512, None).with_volumes(Volumes {
+            serials: vec![0x1A2B_3C4D, 0],
+            extended: true,
+        }));
         let naming = map::Naming {
             machine: "miles".to_string(),
             machine_from: map::Origin::Advertised,
@@ -1231,12 +1235,14 @@ mod tests {
             map.source.volumes,
             Some(vec![Some("1A2B-3C4D".to_string()), None])
         );
+        assert!(map.source.extended_partition);
         assert_eq!(map.naming.as_ref(), Some(&naming));
         let json: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&summary.paths.manifest).unwrap()).unwrap();
         assert_eq!(json["source"]["host"]["identity"], "advertised");
         assert_eq!(json["source"]["host"]["name"], "miles");
         assert_eq!(json["source"]["volumes"][0], "1A2B-3C4D");
+        assert_eq!(json["source"]["extended_partition"], true);
         assert_eq!(json["naming"]["description"], "games");
         assert_eq!(json["naming"]["machine_from"], "advertised");
 

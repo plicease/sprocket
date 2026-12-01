@@ -313,7 +313,7 @@ fn machine(p: &mut Prompter, advertised: Option<&str>) -> io::Result<Option<(Str
 /// cancelled.
 #[allow(clippy::type_complexity)]
 fn serial(p: &mut Prompter, d: &Descriptor) -> io::Result<Option<(Option<u32>, Option<Origin>)>> {
-    match Serial::of(d.volumes().as_deref()) {
+    match Serial::of(d.volumes().as_ref()) {
         Serial::One(serial) => {
             p.say(&format!(
                 "Volume serial number: {} (reported by the server)",
@@ -354,13 +354,9 @@ fn upper_first(text: &str) -> String {
 /// A disk, briefly enough to fit on one line with the choice's arrows:
 /// its device, label, size and volumes.
 fn disk_choice(d: &Descriptor) -> String {
-    let volumes = match d.volumes().as_deref() {
-        None => String::new(),
-        Some([]) => ", no volumes".to_string(),
-        Some([0]) => ", no serial".to_string(),
-        Some([serial]) => format!(", {}", storage::format_serial(*serial)),
-        Some(v) => format!(", {} partitions", v.len()),
-    };
+    let volumes = d
+        .volumes()
+        .map_or(String::new(), |v| format!(", {}", v.summary()));
     format!(
         "{}: {}, {}{volumes}",
         d.device,
@@ -373,12 +369,14 @@ fn disk_choice(d: &Descriptor) -> String {
 mod tests {
     use super::*;
     use sprocket::native::session::{Capabilities, ClientInfo, Platform};
-    use sprocket::native::storage::{CHS, DiskKind, LINEAR, META_DRIVE_GEOMETRY, volumes_meta};
+    use sprocket::native::storage::{
+        CHS, DiskKind, LINEAR, META_DRIVE_GEOMETRY, Volumes, volumes_meta,
+    };
     use sprocket::transport::{Transport, memory_pair};
 
     fn floppy(volumes: Option<&[u32]>) -> Descriptor {
         let mut meta = vec![(META_DRIVE_GEOMETRY, vec![80, 0, 2, 18])];
-        meta.extend(volumes.map(volumes_meta));
+        meta.extend(volumes.map(|v| volumes_meta(&Volumes::new(v))));
         Descriptor {
             device: 0,
             kind: DiskKind::Removable,
@@ -404,7 +402,10 @@ mod tests {
             unit_size: 512,
             unit_count: 163_430,
             geometry: None,
-            meta: volumes.map(volumes_meta).into_iter().collect(),
+            meta: volumes
+                .map(|v| volumes_meta(&Volumes::new(v)))
+                .into_iter()
+                .collect(),
             label: "BIOS 80 fixed 79.8M".to_string(),
         }
     }
@@ -506,6 +507,26 @@ mod tests {
     }
 
     #[test]
+    fn an_extended_partition_needs_a_description() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A lone extended partition, and one beside a primary FAT volume.
+        for serials in [&[][..], &[0x1A2B_3C4D][..]] {
+            let mut d = fixed(None);
+            d.meta.push(volumes_meta(&Volumes {
+                serials: serials.to_vec(),
+                extended: true,
+            }));
+            let l = listed(Some("julian"), vec![d]);
+            let (plan, out) = typed("\r\rdos\ry\r", &settings(), &l, tmp.path());
+            assert_eq!(file(&plan), "julian-disc-80mb-dos.img");
+            assert!(out.contains("none in the name, as it has an extended partition"));
+            assert!(out.contains("Description (required"));
+            let parts = plan.unwrap().parts;
+            assert_eq!((parts.serial, parts.serial_from), (None, None));
+        }
+    }
+
+    #[test]
     fn a_disk_without_a_serial_needs_a_description() {
         let tmp = tempfile::tempdir().unwrap();
         let l = listed(Some("miles"), vec![floppy(Some(&[0]))]);
@@ -595,7 +616,7 @@ mod tests {
         assert_eq!(disk_choice(&l.devices[0]), "0: BIOS 00 (A:) 1.44M, 1.4 MB");
         assert_eq!(
             disk_choice(&l.devices[1]),
-            "1: BIOS 80 fixed 79.8M, 79.8 MB, 0000-0009"
+            "1: BIOS 80 fixed 79.8M, 79.8 MB, volume 0000-0009"
         );
         // A device from --config only starts the choice there.
         let start = Settings {

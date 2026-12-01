@@ -26,8 +26,10 @@
 #define META_VOLUMES 3
 /* meta: the BIOS drive (tag, length, value) and the drive's geometry
  * (tag, length, cylinders u16, heads, sectors); then, when known, the
- * volumes (tag, length, count, a serial u32 for each). */
+ * volumes (tag, length, flags, count, a serial u32 for each). */
 #define META_LEN (3 + 6)
+/* Volumes flag: an extended partition, whose drives are not listed. */
+#define VOLUMES_EXTENDED 0x01
 #define VOLUMES_MAX 4
 #define VOLUMES_UNKNOWN 0xFF
 
@@ -104,20 +106,21 @@ static int read_linear(const struct disk *d, uint32_t unit)
 
 /*
  * The volumes on d, as for the host's scan_volumes (src/native/storage.rs):
- * a floppy is one volume; a hard disk has one per entry of its master boot
- * record's partition table, extended partitions counted but not followed.
- * Fills serials (0 for a volume without one) and returns how many, or
- * VOLUMES_UNKNOWN if sector 0 cannot be read.
+ * a floppy is one volume; a hard disk has one per primary partition in its
+ * master boot record. An extended partition is not followed and is no
+ * volume: it sets VOLUMES_EXTENDED in *flags. Fills serials (0 for a
+ * volume without one) and returns how many, or VOLUMES_UNKNOWN if sector
+ * 0 cannot be read.
  */
-static uint8_t find_volumes(const struct disk *d, uint32_t *serials)
+static uint8_t find_volumes(const struct disk *d, uint32_t *serials, uint8_t *flags)
 {
     uint32_t start[VOLUMES_MAX];
-    uint8_t kind[VOLUMES_MAX];
     const uint8_t *e;
     uint8_t n = 0;
     uint8_t i;
     int table = 1;
 
+    *flags = 0;
     if (!read_linear(d, 0)) {
         return VOLUMES_UNKNOWN;
     }
@@ -133,21 +136,22 @@ static uint8_t find_volumes(const struct disk *d, uint32_t *serials)
         if (e[0] != 0 && e[0] != 0x80) {
             table = 0;
         }
-        if (e[4] != 0) {
-            kind[n] = e[4];
+        if (e[4] == 0x05 || e[4] == 0x0F || e[4] == 0x85) {
+            *flags |= VOLUMES_EXTENDED;
+        } else if (e[4] != 0) {
             start[n++] = get32(e + 8);
         }
     }
     /* Not a partition table: a disk formatted as one volume. */
-    if (!table || (n == 0 && (sector[0] == 0xEB || sector[0] == 0xE9)
+    if (!table || (n == 0 && !*flags && (sector[0] == 0xEB || sector[0] == 0xE9)
                    && get16(sector + 11) == DISK_SECTOR)) {
+        *flags = 0;
         serials[0] = boot_serial(sector);
         return 1;
     }
     for (i = 0; i < n; i++) {
         serials[i] = 0;
-        if (kind[i] != 0x05 && kind[i] != 0x0F && kind[i] != 0x85 && start[i] != 0
-            && read_linear(d, start[i])) {
+        if (start[i] != 0 && read_linear(d, start[i])) {
             serials[i] = boot_serial(sector);
         }
     }
@@ -164,6 +168,7 @@ static int list_request(uint8_t *out, uint16_t limit, uint8_t *class)
     uint8_t i;
     uint8_t v;
     uint8_t volumes;
+    uint8_t flags;
     uint8_t meta;
     uint32_t serials[VOLUMES_MAX];
     uint8_t *p;
@@ -174,8 +179,9 @@ static int list_request(uint8_t *out, uint16_t limit, uint8_t *class)
     out[0] = disk_count;
     for (i = 0; i < disk_count; i++) {
         label = strlen(disks[i].label);
-        volumes = disks[i].cylinders ? find_volumes(&disks[i], serials) : VOLUMES_UNKNOWN;
-        meta = (uint8_t)(META_LEN + (volumes == VOLUMES_UNKNOWN ? 0 : 3 + 4 * volumes));
+        volumes = disks[i].cylinders ? find_volumes(&disks[i], serials, &flags)
+                                     : VOLUMES_UNKNOWN;
+        meta = (uint8_t)(META_LEN + (volumes == VOLUMES_UNKNOWN ? 0 : 4 + 4 * volumes));
         if (used + 1 + DESC_FIXED + 1 + meta + 1 + label > limit) {
             return fail(class, ERR_INVALID_REQUEST);
         }
@@ -202,12 +208,13 @@ static int list_request(uint8_t *out, uint16_t limit, uint8_t *class)
         p += 25;
         if (volumes != VOLUMES_UNKNOWN) {
             p[0] = META_VOLUMES;
-            p[1] = (uint8_t)(1 + 4 * volumes);
-            p[2] = volumes;
+            p[1] = (uint8_t)(2 + 4 * volumes);
+            p[2] = flags;
+            p[3] = volumes;
             for (v = 0; v < volumes; v++) {
-                put32(p + 3 + 4 * v, serials[v]);
+                put32(p + 4 + 4 * v, serials[v]);
             }
-            p += 3 + 4 * volumes;
+            p += 4 + 4 * volumes;
         }
         p[0] = (uint8_t)label;
         memcpy(p + 1, disks[i].label, label);
