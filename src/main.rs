@@ -222,6 +222,17 @@ struct ImageArgs {
     #[arg(long, conflicts_with_all = ["list", "output", "yes"])]
     ask: bool,
 
+    /// Resume an unfinished image in the current directory, chosen with
+    /// the arrow keys from those whose progress maps show units missing or
+    /// to be reread. Only when the server advertises the machine name the
+    /// map records, and the disk has the same kind, drive, volumes and
+    /// fingerprint; anything else is refused with nothing changed. The
+    /// port, baud rate, retries per unit and recovery passes are asked
+    /// for, starting from the options' values; options given on the command line are used
+    /// without asking. The image's device, geometry and name are its own
+    #[arg(long, conflicts_with_all = ["ask", "list", "output", "device", "geometry", "format", "yes"])]
+    resume: bool,
+
     /// Device number to image, from --list
     #[arg(long)]
     device: Option<u8>,
@@ -276,6 +287,8 @@ struct Given {
     port: bool,
     baud: bool,
     device: bool,
+    recover: bool,
+    retries: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -311,8 +324,12 @@ fn strict() -> clap::Command {
         .mut_subcommand("send", |c| c.mut_arg("file", |a| a.required(true)))
         .mut_subcommand("serve", |c| c.mut_arg("root", |a| a.required(true)))
         .mut_subcommand("image", |c| {
-            c.mut_arg("device", |a| a.required_unless_present_any(["list", "ask"]))
-                .mut_arg("output", |a| a.required_unless_present_any(["list", "ask"]))
+            c.mut_arg("device", |a| {
+                a.required_unless_present_any(["list", "ask", "resume"])
+            })
+            .mut_arg("output", |a| {
+                a.required_unless_present_any(["list", "ask", "resume"])
+            })
         })
 }
 
@@ -336,6 +353,8 @@ where
             port: given("port"),
             baud: given("baud"),
             device: given("device"),
+            recover: given("recover"),
+            retries: given("retries"),
         };
     }
     let Some(path) = cli.config.clone() else {
@@ -343,7 +362,8 @@ where
     };
     let file = config::load(&path)?;
     let (name, sub) = matches.subcommand().expect("a subcommand is required");
-    config::apply(&mut cli.command, sub, file);
+    config::apply(&mut cli.command, sub, file)
+        .with_context(|| format!("config {}", path.display()))?;
 
     let missing = |what: &str, key: &str| -> anyhow::Error {
         let mut cmd = strict();
@@ -361,10 +381,10 @@ where
     match &cli.command {
         Command::Send(a) if a.file.is_none() => return Err(missing("FILE", "file")),
         Command::Serve(a) if a.root.is_none() => return Err(missing("--root", "root")),
-        Command::Image(a) if !a.list && !a.ask && a.device.is_none() => {
+        Command::Image(a) if !a.list && !a.ask && !a.resume && a.device.is_none() => {
             return Err(missing("--device (or --list)", "device"));
         }
-        Command::Image(a) if !a.list && !a.ask && a.output.is_none() => {
+        Command::Image(a) if !a.list && !a.ask && !a.resume && a.output.is_none() => {
             return Err(missing("--output (or --list)", "output"));
         }
         _ => {}
@@ -621,6 +641,9 @@ fn hello_session(
 fn image(args: ImageArgs) -> anyhow::Result<()> {
     if args.ask {
         return wizard::run(args);
+    }
+    if args.resume {
+        return wizard::resume(args);
     }
     let trace = open_trace(args.trace.as_ref(), "image")?;
     let mut link = open_link(&args.port, args.baud, trace.as_ref())

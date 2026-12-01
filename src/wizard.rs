@@ -5,9 +5,14 @@
 //! disk's format or capacity, its volume serial number when it has one
 //! usable serial, and a description ([`sprocket::imaging::naming`]).
 //!
-//! The pieces are kept apart so that a later `--resume` can use them:
-//! [`connection`] chooses the port and baud rate, and [`plan`] the disk,
-//! its geometry and the name, from a listing taken by the caller.
+//! `sprocket image --resume`: resume an unfinished image in the current
+//! directory ([`sprocket::imaging::resume`]), chosen with the arrow keys,
+//! only on the machine and disk it was imaged from (a strict capture,
+//! [`capture::Options::strict`]).
+//!
+//! The pieces are kept apart: [`connection`] chooses the port and baud
+//! rate for both; [`plan`] the disk, its geometry and the name for
+//! `--ask`; [`pick`] the image and recovery passes for `--resume`.
 
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
@@ -17,6 +22,7 @@ use anyhow::Context;
 use sprocket::imaging::capture;
 use sprocket::imaging::map::Origin;
 use sprocket::imaging::naming::{self, Parts, Serial};
+use sprocket::imaging::resume::{self, Candidate, Found};
 use sprocket::native::storage::{self, Descriptor, Geometry};
 use sprocket::ports;
 use sprocket::prompt::Prompter;
@@ -72,6 +78,233 @@ pub fn run(mut args: ImageArgs) -> anyhow::Result<()> {
         &capture_options,
         false,
         trace.as_ref(),
+    )
+}
+
+/// Run `--resume`: choose an image here to resume, then resume it, only
+/// if the server and disk are verified as the ones imaged before.
+pub fn resume(mut args: ImageArgs) -> anyhow::Result<()> {
+    // Nothing to resume is found without connecting or asking anything.
+    let found = resume::find(Path::new(".")).context("cannot look for images to resume")?;
+    for warning in &found.warnings {
+        eprintln!("warning: {warning}");
+    }
+    if found.candidates.is_empty() {
+        anyhow::bail!("{}", nothing_to_resume(&found));
+    }
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        anyhow::bail!(
+            "--resume asks which image to resume, so it needs a terminal on standard input and \
+             standard error; give --device and --output to resume one without asking"
+        );
+    }
+    let Some(pick) = with_prompter(|p| pick(p, &found.candidates, &mut args))? else {
+        anyhow::bail!("cancelled; nothing was changed");
+    };
+    let chosen = &found.candidates[pick.index];
+    let source = &chosen.map.source;
+
+    let trace = crate::open_trace(args.trace.as_ref(), "image --resume")?;
+    let mut link = crate::open_link(&args.port, args.baud, trace.as_ref())
+        .with_context(|| format!("cannot open {}", args.port))?;
+    let options = crate::image_session(&args);
+    eprintln!(
+        "calling the server on {}; waiting up to {}s (Ctrl-C to stop)",
+        args.port, args.wait
+    );
+    let listed = crate::list_disks(link.as_mut(), &options)?;
+    // The machine is checked before anything else is asked; the disk is
+    // checked again, with its fingerprint, before anything is written.
+    capture::verify_host(&source.host, listed.client.name.as_deref())?;
+    if !listed.devices.iter().any(|d| d.device == source.device) {
+        anyhow::bail!(
+            "the server has no device {}, which {} was imaged from; nothing was changed",
+            source.device,
+            chosen.paths.image.display()
+        );
+    }
+    let question = resume_question(chosen, pick.recover, args.baud);
+    if with_prompter(|p| p.yes(&question))? != Some(true) {
+        anyhow::bail!("not resumed; nothing was changed");
+    }
+
+    let capture_options = resume_options(
+        &args,
+        chosen,
+        pick,
+        sprocket::native::session::Options {
+            previous_session: Some(listed.session),
+            ..options
+        },
+    );
+    crate::run_capture(
+        link.as_mut(),
+        &chosen.paths.image,
+        &capture_options,
+        false,
+        trace.as_ref(),
+    )
+}
+
+/// The capture that resumes `chosen` as picked: strictly, as chosen, on
+/// its own device, with the chosen retries and recovery passes.
+fn resume_options(
+    args: &ImageArgs,
+    chosen: &Candidate,
+    pick: Pick,
+    session: sprocket::native::session::Options,
+) -> capture::Options {
+    capture::Options {
+        device: chosen.map.source.device,
+        retries: pick.retries,
+        recover: pick.recover,
+        strict: true,
+        expect: Some(chosen.expected.clone()),
+        session,
+        ..crate::capture_settings(args)
+    }
+}
+
+/// Why `--resume` has nothing to offer.
+fn nothing_to_resume(found: &Found) -> String {
+    let mut text = "no image in the current directory can be resumed: --resume looks here (not \
+                    below) for progress maps, NAME.img.map, showing units missing, failed, \
+                    suspect or conflicting"
+        .to_string();
+    match found.complete {
+        0 => {}
+        1 => text.push_str("; 1 image is complete"),
+        n => text.push_str(&format!("; {n} images are complete")),
+    }
+    if !found.warnings.is_empty() {
+        text.push_str("; see the warnings above for those that are not offered");
+    }
+    text
+}
+
+/// What [`pick`] chose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pick {
+    /// Which candidate.
+    pub index: usize,
+    /// Retries per unit on the server.
+    pub retries: u8,
+    /// Recovery passes.
+    pub recover: u32,
+}
+
+/// Recovery passes offered.
+const PASSES: [u32; 6] = [0, 1, 2, 3, 5, 10];
+/// Retries per unit offered.
+const RETRIES: [u8; 6] = [0, 1, 2, 3, 5, 10];
+
+/// Choose a number from `offered` and `start` (added if it is not among
+/// them), starting at `start`. `None` if cancelled.
+fn choose_number<T: Copy + Ord + ToString>(
+    p: &mut Prompter,
+    question: &str,
+    offered: &[T],
+    start: T,
+) -> io::Result<Option<T>> {
+    let mut numbers = offered.to_vec();
+    if !numbers.contains(&start) {
+        numbers.push(start);
+        numbers.sort_unstable();
+    }
+    let at = numbers.iter().position(|&n| n == start).unwrap_or(0);
+    let labels: Vec<String> = numbers.iter().map(ToString::to_string).collect();
+    Ok(p.choose(question, &labels, at)?.map(|i| numbers[i]))
+}
+
+/// Choose the image to resume (always asked, even of one), then the port,
+/// baud rate, retries per unit and recovery passes. Its name, device and geometry are its
+/// own, and not asked. `None` if cancelled.
+pub fn pick(
+    p: &mut Prompter,
+    candidates: &[Candidate],
+    args: &mut ImageArgs,
+) -> io::Result<Option<Pick>> {
+    let labels: Vec<String> = candidates.iter().map(Candidate::describe).collect();
+    let Some(index) = p.choose("Image to resume:", &labels, 0)? else {
+        return Ok(None);
+    };
+    let c = &candidates[index];
+    let source = &c.map.source;
+    p.say(&format!(
+        "Imaged from: {} (as the server advertised it), device {}, {}{}",
+        source.host.name().unwrap_or("?"),
+        source.device,
+        source.label,
+        source.geometry.map_or(String::new(), |g| format!(
+            ", by geometry {}/{}/{}",
+            g.cylinders, g.heads, g.sectors
+        ))
+    ))?;
+    p.say(&format!(
+        "To do: {} units to read, {} to reread",
+        c.counts.missing, c.recoverable
+    ))?;
+    if !connection(p, args)? {
+        return Ok(None);
+    }
+    let retries = if args.given.retries {
+        p.say(&format!("Retries per unit: {}", args.retries))?;
+        args.retries
+    } else {
+        match choose_number(
+            p,
+            "Retries per unit, on the server:",
+            &RETRIES,
+            args.retries,
+        )? {
+            Some(n) => n,
+            None => return Ok(None),
+        }
+    };
+    // Units to reread need a recovery pass to be reread at all.
+    let start = if c.recoverable > 0 {
+        args.recover.max(1)
+    } else {
+        args.recover
+    };
+    let recover = if args.given.recover {
+        p.say(&format!("Recovery passes: {}", args.recover))?;
+        args.recover
+    } else {
+        match choose_number(
+            p,
+            "Recovery passes over failed, suspect and conflicting units:",
+            &PASSES,
+            start,
+        )? {
+            Some(n) => n,
+            None => return Ok(None),
+        }
+    };
+    Ok(Some(Pick {
+        index,
+        retries,
+        recover,
+    }))
+}
+
+/// The question that starts resuming `c`.
+fn resume_question(c: &Candidate, recover: u32, baud: u32) -> String {
+    let unit = u64::from(c.map.source.unit_size);
+    let wire = c.counts.missing * unit * 10 / u64::from(baud.max(1));
+    let reread = match (c.recoverable, recover) {
+        (0, _) => String::new(),
+        (_, 0) => format!(", leaving {} to reread", c.recoverable),
+        (n, passes) => format!(", and reread up to {n} in {passes} recovery passes"),
+    };
+    format!(
+        "Resume {} from device {} ({}): read {} units (at least {} on the wire at {baud} \
+         baud){reread}?",
+        c.paths.image.display(),
+        c.map.source.device,
+        c.map.source.label,
+        c.counts.missing,
+        crate::duration(wire),
     )
 }
 
@@ -716,5 +949,222 @@ mod tests {
         assert!(parse(&["--ask", "--yes"]).is_err());
         let a = image_args(&["--device", "1", "--baud", "9600"]);
         assert!(a.given.device && a.given.baud && !a.given.port);
+    }
+
+    fn resume_args(args: &[&str]) -> ImageArgs {
+        let cli = crate::resolve(["sprocket", "image", "--resume"].iter().chain(args)).unwrap();
+        match cli.command {
+            crate::Command::Image(a) => a,
+            _ => unreachable!(),
+        }
+    }
+
+    /// An image of 100 units of a floppy, `captured` of them captured and
+    /// `failed` failed after them.
+    fn candidate(name: &str, captured: u32, failed: u32) -> Candidate {
+        use sprocket::imaging::map::{Entry, Host, Map, Mode, Source, State};
+        let source = Source {
+            device: 0,
+            label: "BIOS 00 (A:) 1.44M".to_string(),
+            kind: "removable".to_string(),
+            unit_size: 512,
+            unit_count: 100,
+            geometry: Some(sprocket::imaging::map::Geometry {
+                cylinders: 80,
+                heads: 2,
+                sectors: 18,
+                first_sector: 1,
+            }),
+            reported_geometry: None,
+            drive_geometry: None,
+            bios_drive: Some(0),
+            client_platform: "dos".to_string(),
+            client_version: "0.7.0".to_string(),
+            host: Host::from_name(Some("miles")),
+            volumes: None,
+            extended_partition: false,
+        };
+        let mut map = Map::new(source, Mode::Raw);
+        let entry = |state| Entry {
+            state,
+            attempts: 1,
+            ..Entry::MISSING
+        };
+        map.set(0, captured, entry(State::Captured));
+        map.set(captured, captured + failed, entry(State::Failed));
+        Candidate {
+            paths: capture::Paths::new(Path::new(name)),
+            counts: map.counts(),
+            recoverable: map.recoverable(),
+            expected: capture::Expected {
+                map_sha256: String::new(),
+                image_len: 0,
+            },
+            map,
+        }
+    }
+
+    /// Pick with these keys typed; the pick and what was shown.
+    fn picked(
+        keys: &str,
+        candidates: &[Candidate],
+        args: &mut ImageArgs,
+    ) -> (Option<Pick>, String) {
+        let (mut user, mut terminal) = memory_pair();
+        user.write_all(keys.as_bytes()).unwrap();
+        drop(user);
+        let mut out = Vec::new();
+        let pick = pick(
+            &mut Prompter::new(&mut terminal, &mut out),
+            candidates,
+            args,
+        )
+        .unwrap();
+        (pick, String::from_utf8(out).unwrap())
+    }
+
+    fn pick_of(index: usize, retries: u8, recover: u32) -> Option<Pick> {
+        Some(Pick {
+            index,
+            retries,
+            recover,
+        })
+    }
+
+    #[test]
+    fn one_image_is_still_chosen_with_enter() {
+        let one = [candidate("miles-disc-1440k-games.img", 40, 0)];
+        let mut args = resume_args(&["--port", "/dev/ttyS1", "--baud", "38400"]);
+        // Nothing typed: not chosen.
+        let (pick, out) = picked("", &one, &mut args);
+        assert_eq!(pick, None);
+        assert!(
+            out.contains("Image to resume: < miles-disc-1440k-games.img: 40 of 100 units (40%) >")
+        );
+        assert!(out.contains("(cancelled)"));
+        let (pick, out) = picked("\r\r\r", &one, &mut args);
+        assert_eq!(pick, pick_of(0, 3, 0));
+        assert!(out.contains("Imaged from: miles (as the server advertised it), device 0"));
+        assert!(out.contains("by geometry 80/2/18"));
+        assert!(out.contains("To do: 60 units to read, 0 to reread"));
+        // Nothing about the name or the disk is asked.
+        assert!(!out.contains("Description") && !out.contains("Disk:"));
+    }
+
+    #[test]
+    fn images_are_chosen_and_failures_get_a_recovery_pass() {
+        let two = [candidate("a.img", 40, 0), candidate("b.img", 90, 10)];
+        let mut args = resume_args(&["--port", "/dev/ttyS1"]);
+        args.baud = 9600;
+        // The second image, a faster baud rate, the default retries and
+        // the pass proposed.
+        let keys = format!("{RIGHT}\r{RIGHT}\r\r\r");
+        let (pick, out) = picked(&keys, &two, &mut args);
+        assert_eq!(pick, pick_of(1, 3, 1));
+        assert_eq!(args.baud, 19200);
+        assert!(out.contains("[2/2]") && out.contains("b.img: 90 of 100 units (90%), 10 failed"));
+        assert!(out.contains("Retries per unit, on the server: < 3 >"));
+        assert!(out.contains("Recovery passes over failed, suspect and conflicting units: < 1 >"));
+        // More passes.
+        let mut args = resume_args(&["--port", "/dev/ttyS1", "--baud", "9600"]);
+        let (pick, _) = picked(&format!("{RIGHT}\r\r{RIGHT}{RIGHT}\r"), &two, &mut args);
+        assert_eq!(pick, pick_of(1, 3, 3));
+        // Given on the command line: not asked.
+        let mut args = resume_args(&[
+            "--port",
+            "/dev/ttyS1",
+            "--baud",
+            "9600",
+            "--recover",
+            "4",
+            "--retries",
+            "7",
+        ]);
+        let (pick, out) = picked("\r", &two, &mut args);
+        assert_eq!(pick, pick_of(0, 7, 4));
+        assert!(out.contains("Retries per unit: 7\r\n"));
+        assert!(out.contains("Recovery passes: 4\r\n"));
+    }
+
+    #[test]
+    fn retries_start_from_the_options() {
+        let one = [candidate("a.img", 40, 0)];
+        let mut args = resume_args(&["--port", "/dev/ttyS1", "--baud", "9600"]);
+        // As if from the config file: not one offered, so added, and
+        // where the choice starts.
+        args.retries = 4;
+        let (pick, out) = picked("\r\r\r", &one, &mut args);
+        assert_eq!(pick, pick_of(0, 4, 0));
+        assert!(out.contains("Retries per unit, on the server: < 4 > [5/7]"));
+        // Left from 4 is 3; right of 10 wraps to 0.
+        let (pick, _) = picked("\r\x1b[D\r\r", &one, &mut args);
+        assert_eq!(pick, pick_of(0, 3, 0));
+        args.retries = 10;
+        let (pick, _) = picked(&format!("\r{RIGHT}\r\r"), &one, &mut args);
+        assert_eq!(pick, pick_of(0, 0, 0));
+        // Cancelled at the retries.
+        let (pick, _) = picked("\r\x1b", &one, &mut args);
+        assert_eq!(pick, None);
+        // Only the command line's value is used without asking.
+        assert!(resume_args(&["--retries", "5"]).given.retries);
+        assert!(!resume_args(&[]).given.retries);
+        assert!(crate::resolve(["sprocket", "image", "--resume", "--retries", "256"]).is_err());
+    }
+
+    #[test]
+    fn the_choices_reach_the_capture() {
+        let c = candidate("a.img", 40, 0);
+        let args = resume_args(&["--retries", "2", "--recover", "1", "--max-units", "4"]);
+        let o = resume_options(
+            &args,
+            &c,
+            pick_of(0, 7, 5).unwrap(),
+            sprocket::native::session::Options::default(),
+        );
+        assert_eq!((o.device, o.retries, o.recover, o.max_units), (0, 7, 5, 4));
+        assert!(o.strict && !o.new_only && o.geometry.is_none());
+        assert_eq!(o.expect, Some(c.expected.clone()));
+    }
+
+    #[test]
+    fn the_resume_question_says_what_is_left() {
+        let c = candidate("b.img", 90, 10);
+        let q = resume_question(&c, 1, 9600);
+        assert!(q.starts_with("Resume b.img from device 0 (BIOS 00 (A:) 1.44M): read 0 units"));
+        assert!(
+            q.ends_with(", and reread up to 10 in 1 recovery passes?"),
+            "{q}"
+        );
+        assert!(resume_question(&c, 0, 9600).ends_with(", leaving 10 to reread?"));
+        let found = Found {
+            complete: 2,
+            warnings: vec!["x".to_string()],
+            ..Found::default()
+        };
+        let text = nothing_to_resume(&found);
+        assert!(text.contains("2 images are complete") && text.contains("warnings above"));
+    }
+
+    #[test]
+    fn resume_conflicts_with_choosing_a_new_image() {
+        let parse = |args: &[&str]| crate::resolve(["sprocket", "image"].iter().chain(args));
+        assert!(parse(&["--resume"]).is_ok());
+        assert!(parse(&["--resume", "--port", "/dev/ttyS1", "--baud", "9600"]).is_ok());
+        assert!(parse(&["--resume", "--recover", "2", "--retries", "5"]).is_ok());
+        for other in [
+            &["--ask"][..],
+            &["--list"],
+            &["--output", "a.img"],
+            &["--device", "1"],
+            &["--geometry", "80/2/18"],
+            &["--format", "720"],
+            &["--yes"],
+        ] {
+            let args: Vec<&str> = ["--resume"].iter().chain(other).copied().collect();
+            assert!(parse(&args).is_err(), "{other:?}");
+        }
+        let a = resume_args(&["--recover", "2"]);
+        assert!(a.resume && a.given.recover && a.recover == 2);
+        assert!(!resume_args(&[]).given.recover);
     }
 }

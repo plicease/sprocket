@@ -167,6 +167,9 @@ pub(crate) mod memory {
         Slow(Duration),
         /// Reads as if the unit held this stamp: the disk changed.
         Data(u32),
+        /// As `Slow`, and from then on the disk no longer reports its BIOS
+        /// drive or volumes: a client that stopped saying.
+        Forget(Duration),
     }
 
     use super::super::storage::Volumes;
@@ -187,6 +190,8 @@ pub(crate) mod memory {
         /// Volumes, reported in `meta` as a DOS client does.
         pub volumes: Option<Volumes>,
         faults: Mutex<HashMap<u32, Fault>>,
+        /// Its BIOS drive and volumes are no longer reported.
+        forgotten: std::sync::atomic::AtomicBool,
         /// Every unit read, in order, including failed attempts.
         pub reads: Mutex<Vec<u32>>,
         flaky_reads: Mutex<u32>,
@@ -203,6 +208,7 @@ pub(crate) mod memory {
                 drive: None,
                 volumes: None,
                 faults: Mutex::new(HashMap::new()),
+                forgotten: std::sync::atomic::AtomicBool::new(false),
                 reads: Mutex::new(Vec::new()),
                 flaky_reads: Mutex::new(0),
             }
@@ -230,6 +236,12 @@ pub(crate) mod memory {
 
         pub fn fault(&self, unit: u32, fault: Fault) {
             self.faults.lock().unwrap().insert(unit, fault);
+        }
+
+        /// From now on, its BIOS drive and volumes are not reported.
+        pub fn forget(&self) {
+            self.forgotten
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
 
         /// The unit reads cleanly from now on.
@@ -274,12 +286,16 @@ pub(crate) mod memory {
                 geometry: self.geometry,
                 meta: {
                     use super::super::storage::{META_BIOS_DRIVE, META_DRIVE_GEOMETRY};
-                    let mut meta = vec![(META_BIOS_DRIVE, vec![0x80])];
+                    let forgotten = self.forgotten.load(std::sync::atomic::Ordering::SeqCst);
+                    let mut meta = Vec::new();
+                    if !forgotten {
+                        meta.push((META_BIOS_DRIVE, vec![0x80]));
+                    }
                     if let Some(g) = self.drive {
                         let c = g.cylinders.to_le_bytes();
                         meta.push((META_DRIVE_GEOMETRY, vec![c[0], c[1], g.heads, g.sectors]));
                     }
-                    if let Some(volumes) = &self.volumes {
+                    if let Some(volumes) = self.volumes.as_ref().filter(|_| !forgotten) {
                         meta.push(volumes_meta(volumes));
                     }
                     meta
@@ -339,6 +355,14 @@ pub(crate) mod memory {
                 Some(Fault::Slow(delay)) => {
                     faults.remove(&unit);
                     drop(faults);
+                    thread::sleep(delay);
+                    Ok(clean(0))
+                }
+                Some(Fault::Forget(delay)) => {
+                    faults.remove(&unit);
+                    drop(faults);
+                    self.forgotten
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
                     thread::sleep(delay);
                     Ok(clean(0))
                 }
