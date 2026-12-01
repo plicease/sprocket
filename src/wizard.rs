@@ -197,13 +197,25 @@ pub fn plan(
             continue;
         }
         let path = dir.join(parts.file_name());
-        if !capture::Paths::new(&path).existing().is_empty() {
+        let paths = capture::Paths::new(&path);
+        if let Some(found) = paths.existing().into_iter().next() {
+            // Only an image with its map can be resumed; anything else is
+            // left over, and capture would refuse it as orphaned.
+            let advice = if paths.map.exists() {
+                format!(
+                    "to resume it, run sprocket image --device {} --output {}",
+                    d.device,
+                    path.display()
+                )
+            } else {
+                format!(
+                    "{} is left over; move it aside to use this name",
+                    found.display()
+                )
+            };
             p.say(&format!(
-                "{} already exists, and is not a new image; to resume it, run \
-                 sprocket image --device {} --output {}. Give another description.",
+                "{} already exists, and is not a new image; {advice}. Give another description.",
                 path.display(),
-                d.device,
-                path.display()
             ))?;
             continue;
         }
@@ -574,7 +586,10 @@ mod tests {
                 .count(),
             4
         );
-        assert!(out.contains("sprocket image --device 0 --output"));
+        // Only the one with a map can be resumed.
+        assert_eq!(out.matches("sprocket image --device 0 --output").count(), 1);
+        assert!(out.contains("disk-3.img.reads is left over; move it aside"));
+        assert!(out.contains("disk-4.img.json is left over; move it aside"));
     }
 
     #[test]
