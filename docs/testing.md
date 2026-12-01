@@ -252,6 +252,35 @@ The **59,360-sector FAT16 partition** plus **32 hidden sectors** accounts for th
 
 **Scope of validation:** This establishes a **complete SPROCKET-reported physical hard-disk capture over a sustained serial session**, a mountable partition, readable directory tree, and a FAT16 filesystem check with no reported errors. It does **not** establish that every file's data matches an independent source checksum or that a separately captured image is byte-for-byte identical. Unlike the floppy test, no whole-file checksum comparison was supplied for C:.
 
+### Real hardware: Model 70 (`miles`) vs Model 50 (`julian`) — same STAR16 floppy (2026-12-01)
+
+On **2026-12-01**, the same physical **STAR16** 1.44 MB floppy was imaged first on `julian` (IBM PS/2 Model 50, 80286) and then twice on `miles` (IBM PS/2 Model 70, 80386) through SPROCKET's DOS BIOS-disk server. The Linux host was `twintwist` using `/dev/ttyS1`, the same null-modem cable and host serial hardware; the user moved the connections from one PC to the other without reconfiguring the host. All three disk-image manifests identify DOS SPROCKET **0.6.0**, host SPROCKET **0.4.0**, BIOS device **00h** (A:), **80 cylinders × 2 heads × 18 sectors**, and **2,880 × 512-byte units**. The successful `julian` run used **115200 baud**; the two archived `miles` floppy runs used **57600 baud**.
+
+The following results were independently checked against the **three image, map, and JSON manifest triples** (`julian-disc-a-img`, `miles-disc-star16.img`, and `miles-disc-star16-2.img`) from the supplied `sprocket-floppy.tar.gz` test archive:
+
+| Capture | Manifest status | Captured | Failed | Missing | Manifest image SHA-256 |
+| --- | --- | ---: | ---: | ---: | --- |
+| `julian-disc-a-img` | complete | **2880** | **0** | 0 | `c2e79fcd352baa74123f7f7eb05715cad20791327a8fc4f51b0c59890399f6f5` |
+| `miles-disc-star16.img` | incomplete | **2864** | **16** | 0 | `c44973e51d30980e4043324f2ab401da25ee47f9f9c11ee17fca812791eefded` |
+| `miles-disc-star16-2.img` | incomplete | **2870** | **10** | 0 | `43d2be74c97b6f1f258b5321ba352f31ee70b927bd92c9726f2782c612f5a16f` |
+
+Each image's independently recomputed SHA-256 matched the hash in its manifest. Comparisons of each **successfully captured `miles` sector** against the corresponding 512-byte sector from the `julian` image produced **zero mismatches**: 2,864 + 2,870 = **5,734 successful sector reads**. All recorded failed-sector positions in the two `miles` images are zero-filled. The manifests report **no suspect or conflicting sectors**. Zero-filled failed positions were **excluded**, not treated as successful matches.
+
+The failure locations (zero-based unit indices, derived from the maps' half-open `[start,end)` ranges) were:
+
+- **`miles` run 1 (16):** `2719, 2720, 2723, 2754, 2768, 2769, 2786, 2801, 2803, 2804, 2831, 2833, 2835, 2862, 2863, 2865`.
+- **`miles` run 2 (10):** `2737, 2754, 2803, 2804, 2817, 2833, 2835, 2862, 2863, 2865`.
+- **Failed both times (8):** `2754, 2803, 2804, 2833, 2835, 2862, 2863, 2865`.
+- **Union:** 18 unique failed sectors; across the two runs, **2,872 distinct sectors** were captured successfully by `miles`.
+
+Every failed sector is between units **2719 and 2865**, corresponding to floppy **cylinders 75–79** (higher cylinder numbers lie nearer the *inner* edge of a 3.5-inch disk); the eight repeatedly failed units are in cylinders **76–79**. All failed reads returned BIOS status **`0x0010`**, conventionally the INT 13h CRC/ECC read error. Those are BIOS disk-read failures reported by the DOS server—not a transport checksum mismatch in the saved images.
+
+**Separate serial observation:** During an earlier **115200-baud** imaging attempt on `miles`, the host showed intermittent pauses estimated at **30 seconds or longer**, with no noticeable drive activity, and the DOS server reportedly showed some dropped frames (exact counter values not recorded). The user observed no comparable pauses when lowering `miles` to **57600 baud**, and successfully tested resuming an interrupted **hard-disk** image at that changed rate. `julian` had previously imaged successfully at 115200. These serial observations are **not** evidenced by the three floppy image manifests; they are contemporaneous operator observations and should not be taken as a proven diagnosis or conflated with the BIOS CRC failures. In particular, the floppy read failures persisted at 57600.
+
+**Interpretation and limits:** The successful-sector comparisons strongly support correct transfer and persistence of the bytes that BIOS returned. The repeated, end-of-disk BIOS `0x10` errors on `miles` suggest a **drive/media interaction**, potentially the Model 70's floppy drive, head positioning, or marginal media, but do not establish which is responsible. `julian`'s success on the same disk argues against the disk being universally unreadable. The image comparison is **not** an independently measured hardware-error root cause, a guarantee about failed sectors, or proof that the 115200-baud pauses and floppy failures share a cause.
+
+**Potential follow-up:** Try a second known-good floppy in `miles`, compare the drive's read results near cylinders 75–79, collect per-session serial/dropped-frame counters, and use host traces to diagnose the separate 115200-baud pauses. Retain the partial images/maps as recovery and resume fixtures; do not silently consider a zero-filled failed sector valid data.
+
 ### Real hardware: P75 (`smokey`)
 
 Run on 2026-10-22: `smokey`, an IBM ThinkPad 755CX (Pentium 75), running DOS. Linked to `twintwist` (`/dev/ttyS0`) by a null-modem cable. Each run was `sprocket hello --baud <rate> --port /dev/ttyS0 --trace trace.log`: `HELLO`, three 1024-byte pings and `CLOSE`.
