@@ -78,6 +78,14 @@ impl Entry {
     pub fn suspect(&self) -> bool {
         self.state == State::Captured && (self.code != 0 || self.reread_failures != 0)
     }
+
+    /// A recovery pass rereads it: failed, or captured with a status or
+    /// conflicting rereads. (A unit suspect only for a reread that failed
+    /// has its data, and the failure, recorded already.)
+    pub fn needs_recovery(&self) -> bool {
+        self.state == State::Failed
+            || self.state == State::Captured && (self.code != 0 || self.conflict)
+    }
 }
 
 fn is_zero<T: Default + PartialEq>(v: &T) -> bool {
@@ -387,6 +395,15 @@ impl Map {
             }
         }
         c
+    }
+
+    /// Units a recovery pass would reread ([`Entry::needs_recovery`]).
+    pub fn recoverable(&self) -> u64 {
+        self.ranges
+            .iter()
+            .filter(|r| r.entry.needs_recovery())
+            .map(|r| u64::from(r.end - r.start))
+            .sum()
     }
 
     /// Every unit captured or deliberately skipped.

@@ -979,10 +979,7 @@ impl<'o> Capture<'o> {
         self.map
             .ranges()
             .iter()
-            .filter(|r| {
-                r.entry.state == State::Failed
-                    || r.entry.state == State::Captured && (r.entry.code != 0 || r.entry.conflict)
-            })
+            .filter(|r| r.entry.needs_recovery())
             .flat_map(|r| r.start..r.end)
             .collect()
     }
