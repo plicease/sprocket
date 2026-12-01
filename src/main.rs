@@ -12,6 +12,7 @@ use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
 use sprocket::files::Root;
 use sprocket::imaging::capture::{self, Paths};
+use sprocket::imaging::map;
 use sprocket::native::{self, session};
 use sprocket::trace::Trace;
 use sprocket::xmodem::{self, Event, RetryReason};
@@ -799,6 +800,80 @@ fn confirm_start(
     }
 }
 
+/// The `done/total units (N%), F failed` line a capture redraws in place
+/// on a terminal, at most once every `every`, and draws once more when the
+/// capture ends.
+struct ProgressLine<W: Write> {
+    out: W,
+    every: Duration,
+    shown: std::time::Instant,
+    /// What the line shows now, if the cursor is still on it.
+    drawn: Option<String>,
+    /// The counts of the latest progress event, drawn or not.
+    last: Option<map::Counts>,
+}
+
+impl<W: Write> ProgressLine<W> {
+    fn new(out: W, every: Duration, now: std::time::Instant) -> Self {
+        ProgressLine {
+            out,
+            every,
+            shown: now,
+            drawn: None,
+            last: None,
+        }
+    }
+
+    fn text(counts: &map::Counts) -> String {
+        let total = counts.captured + counts.missing + counts.failed + counts.skipped;
+        let done = total - counts.missing;
+        // Rounded down, so only a run with nothing missing shows 100%.
+        format!(
+            "{done}/{total} units ({}%), {} failed",
+            (done * 100).checked_div(total).unwrap_or(100),
+            counts.failed
+        )
+    }
+
+    fn draw(&mut self, counts: &map::Counts) {
+        let text = Self::text(counts);
+        if self.drawn.as_deref() != Some(text.as_str()) {
+            let _ = write!(self.out, "\r{text}");
+            let _ = self.out.flush();
+            self.drawn = Some(text);
+        }
+    }
+
+    /// Note new counts, drawing them if the line was not drawn recently.
+    fn update(&mut self, counts: &map::Counts, now: std::time::Instant) {
+        self.last = Some(*counts);
+        if now.duration_since(self.shown) >= self.every {
+            self.draw(counts);
+            self.shown = now;
+        }
+    }
+
+    /// End the line, so that other text starts on a line of its own.
+    fn break_line(&mut self) {
+        if self.drawn.take().is_some() {
+            let _ = writeln!(self.out);
+            let _ = self.out.flush();
+        }
+    }
+
+    /// Draw the final counts whatever the interval (`counts`, or else the
+    /// latest seen), then end the line. Nothing is drawn if the capture
+    /// reported no progress at all.
+    fn finish(&mut self, counts: Option<&map::Counts>) {
+        if let Some(counts) = counts.or(self.last.as_ref()).copied()
+            && self.last.is_some()
+        {
+            self.draw(&counts);
+        }
+        self.break_line();
+    }
+}
+
 /// Run a capture with progress on standard error, and report how it
 /// ended. Questions about the disk are asked on the terminal, or answered
 /// yes with `yes`.
@@ -816,14 +891,17 @@ fn run_capture(
         }
         ask(&format!("{q}. Continue?"))
     };
-    let tty = io::stderr().is_terminal();
-    let mut shown = std::time::Instant::now();
-    let mut mid_line = false;
+    let mut progress = io::stderr().is_terminal().then(|| {
+        ProgressLine::new(
+            io::stderr(),
+            Duration::from_millis(250),
+            std::time::Instant::now(),
+        )
+    });
     let mut events = |e: &capture::Event| {
         let mut line = |text: &str| {
-            if mid_line {
-                eprintln!();
-                mid_line = false;
+            if let Some(progress) = progress.as_mut() {
+                progress.break_line();
             }
             eprintln!("{text}");
             if let Some(trace) = trace {
@@ -857,26 +935,16 @@ fn run_capture(
             capture::Event::Conflict { unit } => line(&format!(
                 "unit {unit} read differently than before; both are kept"
             )),
-            capture::Event::Progress { counts } if tty => {
-                if shown.elapsed() >= Duration::from_millis(250) {
-                    let total = counts.captured + counts.missing + counts.failed + counts.skipped;
-                    let done = total - counts.missing;
-                    eprint!(
-                        "\r{done}/{total} units ({}%), {} failed",
-                        (done * 100).checked_div(total).unwrap_or(100),
-                        counts.failed
-                    );
-                    let _ = io::stderr().flush();
-                    mid_line = true;
-                    shown = std::time::Instant::now();
+            capture::Event::Progress { counts } => {
+                if let Some(progress) = progress.as_mut() {
+                    progress.update(counts, std::time::Instant::now());
                 }
             }
-            capture::Event::Progress { .. } => {}
         }
     };
     let result = capture::capture(link, output, capture_options, &mut confirm, &mut events);
-    if mid_line {
-        eprintln!();
+    if let Some(progress) = progress.as_mut() {
+        progress.finish(result.as_ref().ok().map(|summary| &summary.counts));
     }
     let summary = match result {
         Ok(summary) => summary,
@@ -1246,6 +1314,98 @@ mod tests {
 
     fn chs(g: native::storage::Geometry) -> (u16, u8, u8) {
         (g.cylinders, g.heads, g.sectors)
+    }
+
+    fn counts(captured: u64, missing: u64, failed: u64) -> map::Counts {
+        map::Counts {
+            captured,
+            missing,
+            failed,
+            ..Default::default()
+        }
+    }
+
+    fn progress_line() -> (ProgressLine<Vec<u8>>, std::time::Instant) {
+        let start = std::time::Instant::now();
+        (
+            ProgressLine::new(Vec::new(), Duration::from_millis(250), start),
+            start,
+        )
+    }
+
+    fn shown(progress: &ProgressLine<Vec<u8>>) -> &str {
+        std::str::from_utf8(&progress.out).unwrap()
+    }
+
+    #[test]
+    fn progress_is_throttled() {
+        let (mut progress, start) = progress_line();
+        progress.update(&counts(1, 9, 0), start);
+        assert_eq!(shown(&progress), "");
+        progress.update(&counts(2, 8, 0), start + Duration::from_millis(250));
+        progress.update(&counts(3, 7, 0), start + Duration::from_millis(300));
+        assert_eq!(shown(&progress), "\r2/10 units (20%), 0 failed");
+    }
+
+    #[test]
+    fn final_progress_is_drawn_before_the_next_interval() {
+        let (mut progress, start) = progress_line();
+        let at = start + Duration::from_secs(1);
+        progress.update(&counts(59391, 1, 0), at);
+        progress.update(&counts(59392, 0, 0), at + Duration::from_millis(10));
+        assert_eq!(shown(&progress), "\r59391/59392 units (99%), 0 failed");
+        progress.finish(Some(&counts(59392, 0, 0)));
+        assert_eq!(
+            shown(&progress),
+            "\r59391/59392 units (99%), 0 failed\r59392/59392 units (100%), 0 failed\n"
+        );
+    }
+
+    #[test]
+    fn final_progress_is_not_drawn_twice() {
+        let (mut progress, start) = progress_line();
+        progress.update(&counts(10, 0, 0), start + Duration::from_secs(1));
+        progress.finish(Some(&counts(10, 0, 0)));
+        assert_eq!(shown(&progress), "\r10/10 units (100%), 0 failed\n");
+    }
+
+    #[test]
+    fn final_progress_after_other_output_starts_a_new_line() {
+        let (mut progress, start) = progress_line();
+        progress.update(&counts(5, 5, 0), start + Duration::from_secs(1));
+        progress.break_line();
+        progress.finish(Some(&counts(9, 0, 1)));
+        assert_eq!(
+            shown(&progress),
+            "\r5/10 units (50%), 0 failed\n\r10/10 units (100%), 1 failed\n"
+        );
+    }
+
+    #[test]
+    fn incomplete_capture_never_shows_100_percent() {
+        let (mut progress, start) = progress_line();
+        progress.update(&counts(998, 2, 0), start);
+        progress.finish(Some(&counts(999, 1, 0)));
+        assert_eq!(shown(&progress), "\r999/1000 units (99%), 0 failed\n");
+    }
+
+    #[test]
+    fn failed_capture_shows_the_latest_counts() {
+        let (mut progress, start) = progress_line();
+        progress.update(&counts(1, 9, 0), start + Duration::from_secs(1));
+        progress.update(&counts(4, 6, 0), start + Duration::from_millis(1010));
+        progress.finish(None);
+        assert_eq!(
+            shown(&progress),
+            "\r1/10 units (10%), 0 failed\r4/10 units (40%), 0 failed\n"
+        );
+    }
+
+    #[test]
+    fn no_progress_draws_nothing() {
+        let (mut progress, _) = progress_line();
+        progress.finish(Some(&counts(10, 0, 0)));
+        assert_eq!(shown(&progress), "");
     }
 
     #[test]
