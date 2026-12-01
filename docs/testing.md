@@ -193,7 +193,7 @@ The whole gap is in `fwrite`. A download's payload is 1016 bytes (the 1 KB limit
 
 ### Real hardware: IBM PS/2 Model 50 (`julian`) floppy imaging (2026-11-30)
 
-On **2026-11-30 Mountain time** (2026-12-01 UTC), an IBM PS/2 Model 50 (`julian`, 80286) ran DOS `SPROCKET SERVER COM1 115200 /D` and served its **physical A: floppy drive** to Linux `twintwist` over a null-modem connection (`/dev/ttyS1`, 115200 baud, 8N1). The DOS server identified itself as **SPROCKET 0.6.0**; the capture manifest reports host version **0.4.0**. Earlier `sprocket image --list` detected BIOS 00h (A:, removable 1.44 MB) and BIOS 80h (fixed 29.0 MB). Only the floppy was imaged.
+On **2026-11-30 Mountain time** (2026-12-01 UTC), an IBM PS/2 Model 50 (`julian`, 80286) ran DOS `SPROCKET SERVER COM1 115200 /D` and served its **physical A: floppy drive** to Linux `twintwist` over a null-modem connection (`/dev/ttyS1`, 115200 baud, 8N1). The DOS server identified itself as **SPROCKET 0.6.0**; the capture manifest reports host version **0.4.0**. Earlier `sprocket image --list` detected BIOS 00h (A:, removable 1.44 MB) and BIOS 80h (fixed 29.0 MB). Only the floppy was imaged in that first run; the subsequent hard-disk capture is documented below.
 
 The host command was `sprocket image --port /dev/ttyS1 --baud 115200 --device 0 --output julian-disc-a-img`. The proposed **80 cylinders / 2 heads / 18 sectors** geometry, probed from the inserted floppy, was accepted interactively. With the default 1024-byte maximum payload, the server returned **one 512-byte sector per request**.
 
@@ -218,6 +218,39 @@ The three output artifacts (`julian-disc-a-img`, `.map`, and `.json`) were subse
 - `mcopy -s -i julian-disc-a.img '::*' julian-floppy/` extracted the filesystem. In `julian-floppy/BIN`, `md5sum -c MD5SUM` reported **22/22 OK**, including `SPROCKET.EXE`, `TERM16.EXE`, and the other DOS tools. An initial `md5sum -c` attempt couldn't open the files because the checksum list used lowercase names while mtools extracted uppercase DOS 8.3 names; after accounting for filename case, every listed checksum matched.
 
 **Scope of validation:** This is an end-to-end **real floppy → BIOS INT 13h reads → DOS SPROCKET → 115200-baud serial link → Linux raw image → FAT12 extraction → file-content checksum** success. It verifies all sectors were captured without *reported* errors and the 22 listed files match the disk's checksum manifest. It is not an independent byte-for-byte comparison with a second physical read of the floppy, and the file hashes do not validate unused sectors or files outside the manifest. The `retries: 3` map field records the retry allowance, not observed failures. The 10:12 elapsed capture is greater than the wire-time estimate because the default request size is one sector and includes BIOS reads and request/response turnaround; no component-by-component timing was measured.
+
+### Real hardware: IBM PS/2 Model 50 (`julian`) hard-disk imaging (2026-11-30)
+
+After the [successful floppy capture](#real-hardware-ibm-ps2-model-50-julian-floppy-imaging-2026-11-30), the same DOS `SPROCKET SERVER COM1 115200 /D` on `julian` served its **physical C: hard disk**, BIOS **80h**, to the Linux host `twintwist` via `/dev/ttyS1` at **115200 baud**. The host command was:
+
+```sh
+sprocket image --port /dev/ttyS1 --baud 115200 --device 1 --output julian-disc-c-img
+```
+
+The server reported a fixed **29.0 MiB** drive with BIOS geometry **29 cylinders / 64 heads / 32 sectors**, **59,392 sectors × 512 bytes = 30,408,704 bytes**. This is the geometry exposed by the BIOS, not necessarily the drive's physical geometry. The operator accepted it for the capture. At the default payload size, SPROCKET requested **one sector per request**.
+
+**Capture result:** the terminal reported `image complete: 59392 units captured`, writing `julian-disc-c-img`, `julian-disc-c-img.map`, and `julian-disc-c-img.json`. Its immediately preceding throttled progress line was `59391/59392 units (99%), 0 failed`; that was **not** a missing sector, because the subsequent completion message reported all 59,392 captured. The misleading final progress display is tracked in [issue #37](https://github.com/plicease/sprocket/issues/37). The capture screen showed **0 failed**. A full hard-disk JSON manifest, with any additional `suspect` or `conflicting` counts and a digest, was not supplied for this test.
+
+**Post-capture validation on `athena`:** the image's first partition was available as `/dev/loop1p1`, mounted at `/home/ollisg/test/sprocket/julian-disc-c`. `df .` reported a **29M filesystem, 27M used, 2.1M available (93% used)**. A recursive `ls -aR` successfully traversed the mounted filesystem, showing MS-DOS system files and directories including `DOS/`, `BIN/`, `MTCP/`, `123R3/` (Lotus 1-2-3), `WP51/` (WordPerfect), `BC/` (Battle Chess), `GLOBAL/`, and `NEW/` (AGI software and resources).
+
+A read-only filesystem check returned **without reporting errors**:
+
+```text
+sudo fsck.fat -vn /dev/loop1p1
+System ID "IBM  5.0"
+Media byte 0xf8 (hard disk)
+512 bytes per logical sector
+2048 bytes per cluster
+2 FATs, 16 bit entries
+32 sectors/track, 64 heads
+32 hidden sectors
+59360 sectors total
+/dev/loop1p1: 1724 files, 13753/14802 clusters
+```
+
+The **59,360-sector FAT16 partition** plus **32 hidden sectors** accounts for the **59,392-sector whole-disk image**. This independently confirms the partition offset and filesystem geometry agree with the BIOS image dimensions. The filesystem check used `-n` and did not repair or alter the image.
+
+**Scope of validation:** This establishes a **complete SPROCKET-reported physical hard-disk capture over a sustained serial session**, a mountable partition, readable directory tree, and a FAT16 filesystem check with no reported errors. It does **not** establish that every file's data matches an independent source checksum or that a separately captured image is byte-for-byte identical. Unlike the floppy test, no whole-file checksum comparison was supplied for C:.
 
 ### Real hardware: P75 (`smokey`)
 
