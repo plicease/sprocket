@@ -139,6 +139,14 @@ A floppy's format is named only for the conventional PC formats (`160k`, `180k`,
 
 The machine's name is the one the server advertises (`SET SPROCKET_NAME=miles`, or `SPROCKET SERVER ... /NAME:miles`; `sprocket serve --name`), or is asked for if it advertises none. The serial number is the one the server reports for the disk's single volume, or is asked for if the server does not report volumes (an older `SPROCKET.EXE`). A disk whose volume has no serial number, that has more than one partition, or that has an extended partition (whose logical drives are not looked at) gets no serial in its name, and then the description is required; otherwise it is optional. Each part is reduced to lower-case letters, digits, `.` and `-`, and the parts are joined by `-`. The full name is shown before anything starts, and a name already used by any file of an image (the image, its map, manifest or reread log, even a dangling link) is refused rather than overwritten or resumed: give another description, or resume that image with `--device N --output NAME.img`. Esc or Ctrl-C at any question cancels without writing anything, and the terminal is restored. `--ask` needs a terminal, and cannot be combined with `--output`, `--list` or `--yes`; with `--config`, the file's `output`, `list` and `yes` are ignored, and its `device` is where the choice of disk starts. The map and manifest record the server's advertised name (or that it gave none) separately from the name typed for the file, and how each part of the file name was found (`naming` in the manifest).
 
+#### Resuming an image with `--resume`
+
+```text
+Linux:        sprocket image --resume
+```
+
+`sprocket image --resume` offers the unfinished images in the current directory, those whose progress maps show units missing, failed, suspect or conflicting, one at a time with Left and Right, with how far along each is; Enter takes one (it asks even if there is only one). It then asks for the port, baud rate and recovery passes (proposing one pass when units need rereading), and keeps the image's own name, device and geometry. It resumes only if the server advertises the machine name recorded when imaging started, and the disk has the same kind, drive, volumes and fingerprint; anything that differs or cannot be checked stops it with nothing changed, without an override. Images it cannot verify, such as those whose maps predate machine names, are listed with a warning and the explicit command that resumes them with questions instead (`--device N --output NAME.img`). It cannot be combined with `--ask`, `--list`, `--output`, `--device`, `--geometry`, `--format` or `--yes`, and with `--config` such a setting in the file is an error. See [docs/imaging.md](docs/imaging.md#resuming-by-choice---resume).
+
 ### Validation status
 
 Emulator results check function and, under 86Box, CPU timing; they do not replace real-hardware validation, which is listed separately.

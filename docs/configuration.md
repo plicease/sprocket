@@ -51,7 +51,7 @@ A variable that is set but empty, such as `SPROCKET_PORT=`, is an error, not a w
 
 ### Required options and arguments
 
-A value the command needs can come from either place: `serve` needs `root` (`--root`), `send` needs `file` (the `FILE` argument), and `image` needs `device` and `output` unless it is listing or asking (`--ask`). If both leave it out, the command stops with an error naming both places, and exits with status 2, as for any command-line error.
+A value the command needs can come from either place: `serve` needs `root` (`--root`), `send` needs `file` (the `FILE` argument), and `image` needs `device` and `output` unless it is listing, asking (`--ask`) or resuming by choice (`--resume`). If both leave it out, the command stops with an error naming both places, and exits with status 2, as for any command-line error.
 
 ### Options that cannot be combined
 
@@ -61,6 +61,7 @@ The checks that apply on the command line apply to the file as well, and to opti
 - `image`: `geometry` and `format` cannot both be in the file. Either one on the command line replaces both of the file's, so `--format 720` overrides `geometry = "80/2/18"`.
 - `serve`: `name` needs native mode.
 - `image`: with `--ask`, the file's `list`, `output` and `yes` are ignored, as the image is named and confirmed interactively; the file's `device` is where the choice of disk starts, and its `port` and `baud` are where those choices start. Only options given on the command line are used without asking.
+- `image`: with `--resume`, the file's `device`, `output`, `geometry`, `format`, `list = true` or `yes = true` is an error naming the key, as the image's map says where and how it is imaged, and an unverified disk is never accepted; the file's `port` and `baud` are where those choices start, its `recover` where the choice of passes starts, and `wait`, `retries`, `max_units` and `trace` apply.
 - `image`: `list = true` cannot be in the file alongside `device` or `output`. `--list` on the command line ignores the file's `device` and `output`, so a file set up for imaging can still list disks; `--device` or `--output` on the command line ignores the file's `list`.
 
 ### Errors
