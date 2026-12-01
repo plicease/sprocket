@@ -196,11 +196,7 @@ pub fn plan(
             continue;
         }
         let path = dir.join(parts.file_name());
-        let paths = capture::Paths::new(&path);
-        if [&paths.image, &paths.map, &paths.manifest]
-            .iter()
-            .any(|f| f.exists())
-        {
+        if !capture::Paths::new(&path).existing().is_empty() {
             p.say(&format!(
                 "{} already exists, and is not a new image; to resume it, run \
                  sprocket image --device {} --output {}. Give another description.",
@@ -562,19 +558,20 @@ mod tests {
     fn existing_images_are_not_reused() {
         let tmp = tempfile::tempdir().unwrap();
         let l = listed(Some("miles"), vec![floppy(Some(&[0x1A2B_3C4D]))]);
-        std::fs::write(tmp.path().join("miles-disc-1440k-1A2B-3C4D.img"), b"").unwrap();
-        // Only a map, from a capture whose image was moved away.
-        std::fs::write(
-            tmp.path().join("miles-disc-1440k-1A2B-3C4D-disk-2.img.map"),
-            b"",
-        )
-        .unwrap();
-        let (plan, out) = typed("\r\r\rdisk 2\rdisk 3\ry\r", &settings(), &l, tmp.path());
-        assert_eq!(file(&plan), "miles-disc-1440k-1A2B-3C4D-disk-3.img");
+        let left = |name: &str| std::fs::write(tmp.path().join(name), b"").unwrap();
+        left("miles-disc-1440k-1A2B-3C4D.img");
+        // Only a map, from a capture whose image was moved away; only a
+        // reread log; only a manifest.
+        left("miles-disc-1440k-1A2B-3C4D-disk-2.img.map");
+        left("miles-disc-1440k-1A2B-3C4D-disk-3.img.reads");
+        left("miles-disc-1440k-1A2B-3C4D-disk-4.img.json");
+        let keys = "\r\r\rdisk 2\rdisk 3\rdisk 4\rdisk 5\ry\r";
+        let (plan, out) = typed(keys, &settings(), &l, tmp.path());
+        assert_eq!(file(&plan), "miles-disc-1440k-1A2B-3C4D-disk-5.img");
         assert_eq!(
             out.matches("already exists, and is not a new image")
                 .count(),
-            2
+            4
         );
         assert!(out.contains("sprocket image --device 0 --output"));
     }
