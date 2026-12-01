@@ -227,8 +227,8 @@ struct ImageArgs {
     /// to be reread. Only when the server advertises the machine name the
     /// map records, and the disk has the same kind, drive, volumes and
     /// fingerprint; anything else is refused with nothing changed. The
-    /// port, baud rate and recovery passes are asked for, starting from
-    /// the options' values; options given on the command line are used
+    /// port, baud rate, retries per unit and recovery passes are asked
+    /// for, starting from the options' values; options given on the command line are used
     /// without asking. The image's device, geometry and name are its own
     #[arg(long, conflicts_with_all = ["ask", "list", "output", "device", "geometry", "format", "yes"])]
     resume: bool,
@@ -288,6 +288,7 @@ struct Given {
     baud: bool,
     device: bool,
     recover: bool,
+    retries: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -353,6 +354,7 @@ where
             baud: given("baud"),
             device: given("device"),
             recover: given("recover"),
+            retries: given("retries"),
         };
     }
     let Some(path) = cli.config.clone() else {

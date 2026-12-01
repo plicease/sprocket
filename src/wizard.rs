@@ -128,17 +128,15 @@ pub fn resume(mut args: ImageArgs) -> anyhow::Result<()> {
         anyhow::bail!("not resumed; nothing was changed");
     }
 
-    let capture_options = capture::Options {
-        device: source.device,
-        recover: pick.recover,
-        strict: true,
-        expect: Some(chosen.expected.clone()),
-        session: sprocket::native::session::Options {
+    let capture_options = resume_options(
+        &args,
+        chosen,
+        pick,
+        sprocket::native::session::Options {
             previous_session: Some(listed.session),
             ..options
         },
-        ..crate::capture_settings(&args)
-    };
+    );
     crate::run_capture(
         link.as_mut(),
         &chosen.paths.image,
@@ -146,6 +144,25 @@ pub fn resume(mut args: ImageArgs) -> anyhow::Result<()> {
         false,
         trace.as_ref(),
     )
+}
+
+/// The capture that resumes `chosen` as picked: strictly, as chosen, on
+/// its own device, with the chosen retries and recovery passes.
+fn resume_options(
+    args: &ImageArgs,
+    chosen: &Candidate,
+    pick: Pick,
+    session: sprocket::native::session::Options,
+) -> capture::Options {
+    capture::Options {
+        device: chosen.map.source.device,
+        retries: pick.retries,
+        recover: pick.recover,
+        strict: true,
+        expect: Some(chosen.expected.clone()),
+        session,
+        ..crate::capture_settings(args)
+    }
 }
 
 /// Why `--resume` has nothing to offer.
@@ -170,15 +187,37 @@ fn nothing_to_resume(found: &Found) -> String {
 pub struct Pick {
     /// Which candidate.
     pub index: usize,
+    /// Retries per unit on the server.
+    pub retries: u8,
     /// Recovery passes.
     pub recover: u32,
 }
 
 /// Recovery passes offered.
 const PASSES: [u32; 6] = [0, 1, 2, 3, 5, 10];
+/// Retries per unit offered.
+const RETRIES: [u8; 6] = [0, 1, 2, 3, 5, 10];
+
+/// Choose a number from `offered` and `start` (added if it is not among
+/// them), starting at `start`. `None` if cancelled.
+fn choose_number<T: Copy + Ord + ToString>(
+    p: &mut Prompter,
+    question: &str,
+    offered: &[T],
+    start: T,
+) -> io::Result<Option<T>> {
+    let mut numbers = offered.to_vec();
+    if !numbers.contains(&start) {
+        numbers.push(start);
+        numbers.sort_unstable();
+    }
+    let at = numbers.iter().position(|&n| n == start).unwrap_or(0);
+    let labels: Vec<String> = numbers.iter().map(ToString::to_string).collect();
+    Ok(p.choose(question, &labels, at)?.map(|i| numbers[i]))
+}
 
 /// Choose the image to resume (always asked, even of one), then the port,
-/// baud rate and recovery passes. Its name, device and geometry are its
+/// baud rate, retries per unit and recovery passes. Its name, device and geometry are its
 /// own, and not asked. `None` if cancelled.
 pub fn pick(
     p: &mut Prompter,
@@ -208,6 +247,20 @@ pub fn pick(
     if !connection(p, args)? {
         return Ok(None);
     }
+    let retries = if args.given.retries {
+        p.say(&format!("Retries per unit: {}", args.retries))?;
+        args.retries
+    } else {
+        match choose_number(
+            p,
+            "Retries per unit, on the server:",
+            &RETRIES,
+            args.retries,
+        )? {
+            Some(n) => n,
+            None => return Ok(None),
+        }
+    };
     // Units to reread need a recovery pass to be reread at all.
     let start = if c.recoverable > 0 {
         args.recover.max(1)
@@ -218,23 +271,21 @@ pub fn pick(
         p.say(&format!("Recovery passes: {}", args.recover))?;
         args.recover
     } else {
-        let mut passes = PASSES.to_vec();
-        if !passes.contains(&start) {
-            passes.push(start);
-            passes.sort_unstable();
-        }
-        let at = passes.iter().position(|&n| n == start).unwrap_or(0);
-        let labels: Vec<String> = passes.iter().map(ToString::to_string).collect();
-        match p.choose(
+        match choose_number(
+            p,
             "Recovery passes over failed, suspect and conflicting units:",
-            &labels,
-            at,
+            &PASSES,
+            start,
         )? {
-            Some(i) => passes[i],
+            Some(n) => n,
             None => return Ok(None),
         }
     };
-    Ok(Some(Pick { index, recover }))
+    Ok(Some(Pick {
+        index,
+        retries,
+        recover,
+    }))
 }
 
 /// The question that starts resuming `c`.
@@ -972,6 +1023,14 @@ mod tests {
         (pick, String::from_utf8(out).unwrap())
     }
 
+    fn pick_of(index: usize, retries: u8, recover: u32) -> Option<Pick> {
+        Some(Pick {
+            index,
+            retries,
+            recover,
+        })
+    }
+
     #[test]
     fn one_image_is_still_chosen_with_enter() {
         let one = [candidate("miles-disc-1440k-games.img", 40, 0)];
@@ -983,14 +1042,8 @@ mod tests {
             out.contains("Image to resume: < miles-disc-1440k-games.img: 40 of 100 units (40%) >")
         );
         assert!(out.contains("(cancelled)"));
-        let (pick, out) = picked("\r\r", &one, &mut args);
-        assert_eq!(
-            pick,
-            Some(Pick {
-                index: 0,
-                recover: 0
-            })
-        );
+        let (pick, out) = picked("\r\r\r", &one, &mut args);
+        assert_eq!(pick, pick_of(0, 3, 0));
         assert!(out.contains("Imaged from: miles (as the server advertised it), device 0"));
         assert!(out.contains("by geometry 80/2/18"));
         assert!(out.contains("To do: 60 units to read, 0 to reread"));
@@ -1003,40 +1056,74 @@ mod tests {
         let two = [candidate("a.img", 40, 0), candidate("b.img", 90, 10)];
         let mut args = resume_args(&["--port", "/dev/ttyS1"]);
         args.baud = 9600;
-        // The second image, a faster baud rate, and the passes proposed.
-        let keys = format!("{RIGHT}\r{RIGHT}\r\r");
+        // The second image, a faster baud rate, the default retries and
+        // the pass proposed.
+        let keys = format!("{RIGHT}\r{RIGHT}\r\r\r");
         let (pick, out) = picked(&keys, &two, &mut args);
-        assert_eq!(
-            pick,
-            Some(Pick {
-                index: 1,
-                recover: 1
-            })
-        );
+        assert_eq!(pick, pick_of(1, 3, 1));
         assert_eq!(args.baud, 19200);
         assert!(out.contains("[2/2]") && out.contains("b.img: 90 of 100 units (90%), 10 failed"));
+        assert!(out.contains("Retries per unit, on the server: < 3 >"));
         assert!(out.contains("Recovery passes over failed, suspect and conflicting units: < 1 >"));
         // More passes.
         let mut args = resume_args(&["--port", "/dev/ttyS1", "--baud", "9600"]);
-        let (pick, _) = picked(&format!("{RIGHT}\r{RIGHT}{RIGHT}\r"), &two, &mut args);
-        assert_eq!(
-            pick,
-            Some(Pick {
-                index: 1,
-                recover: 3
-            })
-        );
+        let (pick, _) = picked(&format!("{RIGHT}\r\r{RIGHT}{RIGHT}\r"), &two, &mut args);
+        assert_eq!(pick, pick_of(1, 3, 3));
         // Given on the command line: not asked.
-        let mut args = resume_args(&["--port", "/dev/ttyS1", "--baud", "9600", "--recover", "4"]);
+        let mut args = resume_args(&[
+            "--port",
+            "/dev/ttyS1",
+            "--baud",
+            "9600",
+            "--recover",
+            "4",
+            "--retries",
+            "7",
+        ]);
         let (pick, out) = picked("\r", &two, &mut args);
-        assert_eq!(
-            pick,
-            Some(Pick {
-                index: 0,
-                recover: 4
-            })
-        );
+        assert_eq!(pick, pick_of(0, 7, 4));
+        assert!(out.contains("Retries per unit: 7\r\n"));
         assert!(out.contains("Recovery passes: 4\r\n"));
+    }
+
+    #[test]
+    fn retries_start_from_the_options() {
+        let one = [candidate("a.img", 40, 0)];
+        let mut args = resume_args(&["--port", "/dev/ttyS1", "--baud", "9600"]);
+        // As if from the config file: not one offered, so added, and
+        // where the choice starts.
+        args.retries = 4;
+        let (pick, out) = picked("\r\r\r", &one, &mut args);
+        assert_eq!(pick, pick_of(0, 4, 0));
+        assert!(out.contains("Retries per unit, on the server: < 4 > [5/7]"));
+        // Left from 4 is 3; right of 10 wraps to 0.
+        let (pick, _) = picked("\r\x1b[D\r\r", &one, &mut args);
+        assert_eq!(pick, pick_of(0, 3, 0));
+        args.retries = 10;
+        let (pick, _) = picked(&format!("\r{RIGHT}\r\r"), &one, &mut args);
+        assert_eq!(pick, pick_of(0, 0, 0));
+        // Cancelled at the retries.
+        let (pick, _) = picked("\r\x1b", &one, &mut args);
+        assert_eq!(pick, None);
+        // Only the command line's value is used without asking.
+        assert!(resume_args(&["--retries", "5"]).given.retries);
+        assert!(!resume_args(&[]).given.retries);
+        assert!(crate::resolve(["sprocket", "image", "--resume", "--retries", "256"]).is_err());
+    }
+
+    #[test]
+    fn the_choices_reach_the_capture() {
+        let c = candidate("a.img", 40, 0);
+        let args = resume_args(&["--retries", "2", "--recover", "1", "--max-units", "4"]);
+        let o = resume_options(
+            &args,
+            &c,
+            pick_of(0, 7, 5).unwrap(),
+            sprocket::native::session::Options::default(),
+        );
+        assert_eq!((o.device, o.retries, o.recover, o.max_units), (0, 7, 5, 4));
+        assert!(o.strict && !o.new_only && o.geometry.is_none());
+        assert_eq!(o.expect, Some(c.expected.clone()));
     }
 
     #[test]
