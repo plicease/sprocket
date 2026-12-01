@@ -138,15 +138,16 @@ impl Image {
 
 /// Fill in the command's options from its section of `file`. `matches`
 /// are the subcommand's, to tell given options from defaults.
-pub fn apply(command: &mut Command, m: &ArgMatches, file: File) {
+pub fn apply(command: &mut Command, m: &ArgMatches, file: File) -> anyhow::Result<()> {
     let layer = Layer(m);
     match command {
         Command::Send(args) => send(&layer, args, file.send),
         Command::Serve(args) => serve(&layer, args, file.serve),
         Command::Client(args) => client(&layer, args, file.client),
         Command::Hello(args) => hello(&layer, args, file.hello),
-        Command::Image(args) => image(&layer, args, file.image),
+        Command::Image(args) => return image(&layer, args, file.image),
     }
+    Ok(())
 }
 
 /// The command line and environment, which override the file.
@@ -218,7 +219,7 @@ fn hello(l: &Layer, a: &mut HelloArgs, c: Hello) {
     l.set_opt("trace", &mut a.trace, c.trace);
 }
 
-fn image(l: &Layer, a: &mut ImageArgs, c: Image) {
+fn image(l: &Layer, a: &mut ImageArgs, c: Image) -> anyhow::Result<()> {
     l.set("port", &mut a.port, c.port);
     l.set("baud", &mut a.baud, c.baud);
     l.set("wait", &mut a.wait, c.wait);
@@ -232,7 +233,29 @@ fn image(l: &Layer, a: &mut ImageArgs, c: Image) {
     // of disk starts.
     if a.ask {
         l.set_opt("device", &mut a.device, c.device);
-        return;
+        return Ok(());
+    }
+
+    // --resume resumes an image as its map records it, and verifies the
+    // disk without asking: a file that names a new image's device, file
+    // or geometry, lists, or says yes, is refused rather than ignored.
+    if a.resume {
+        let conflicts = [
+            ("device", c.device.is_some()),
+            ("output", c.output.is_some()),
+            ("geometry", c.geometry.is_some()),
+            ("format", c.format.is_some()),
+            ("list", c.list == Some(true)),
+            ("yes", c.yes == Some(true)),
+        ];
+        if let Some((key, _)) = conflicts.iter().find(|(_, set)| *set) {
+            anyhow::bail!(
+                "{key} in [image] conflicts with --resume, which resumes an image on the \
+                 device, by the geometry and into the file its progress map records, and \
+                 never continues unverified; remove it, or use another config file"
+            );
+        }
+        return Ok(());
     }
     l.set("yes", &mut a.yes, c.yes);
 
@@ -253,6 +276,7 @@ fn image(l: &Layer, a: &mut ImageArgs, c: Image) {
         l.set_opt("device", &mut a.device, c.device);
         l.set_opt("output", &mut a.output, c.output);
     }
+    Ok(())
 }
 
 /// A value-enum option by the name it takes on the command line.
@@ -583,6 +607,36 @@ mod tests {
         assert_eq!((a.device, a.retries), (Some(2), 5));
         // Only the command line's device is used without asking.
         assert!(!a.given.device);
+    }
+
+    #[test]
+    fn resume_refuses_what_it_would_ignore() {
+        // Connection and capture settings are taken.
+        let toml = "[image]\nbaud = 38400\nretries = 5\nrecover = 2\nlist = false\nyes = false\n";
+        let Command::Image(a) = with(toml, &["image", "--resume"]).unwrap().command else {
+            panic!()
+        };
+        assert!(a.resume && !a.given.recover);
+        assert_eq!((a.retries, a.recover), (5, 2));
+        // A new image's settings are not.
+        for line in [
+            "device = 2",
+            "output = \"a.img\"",
+            "geometry = \"80/2/18\"",
+            "format = \"720\"",
+            "list = true",
+            "yes = true",
+        ] {
+            let toml = format!("[image]\n{line}\n");
+            let Err(e) = with(&toml, &["image", "--resume"]) else {
+                panic!("{line} was accepted")
+            };
+            let key = line.split(' ').next().unwrap();
+            assert!(
+                format!("{e:#}").contains(&format!("{key} in [image] conflicts with --resume")),
+                "{e:#}"
+            );
+        }
     }
 
     #[test]

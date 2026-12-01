@@ -360,7 +360,8 @@ where
     };
     let file = config::load(&path)?;
     let (name, sub) = matches.subcommand().expect("a subcommand is required");
-    config::apply(&mut cli.command, sub, file);
+    config::apply(&mut cli.command, sub, file)
+        .with_context(|| format!("config {}", path.display()))?;
 
     let missing = |what: &str, key: &str| -> anyhow::Error {
         let mut cmd = strict();
