@@ -21,6 +21,33 @@ fn write_stdout(buf: &[u8]) -> io::Result<()> {
     out.flush()
 }
 
+/// Columns of the terminal on standard error, if it is one.
+pub fn width() -> Option<usize> {
+    #[cfg(unix)]
+    {
+        let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+        // SAFETY: TIOCGWINSZ only writes the winsize struct passed to it.
+        let ok = unsafe { libc::ioctl(libc::STDERR_FILENO, libc::TIOCGWINSZ, &mut size) } == 0;
+        (ok && size.ws_col > 0).then_some(usize::from(size.ws_col))
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Console::{
+            CONSOLE_SCREEN_BUFFER_INFO, GetConsoleScreenBufferInfo, GetStdHandle, STD_ERROR_HANDLE,
+        };
+        // SAFETY: GetConsoleScreenBufferInfo only writes the struct passed
+        // to it; GetStdHandle does not take ownership.
+        unsafe {
+            let mut info: CONSOLE_SCREEN_BUFFER_INFO = std::mem::zeroed();
+            if GetConsoleScreenBufferInfo(GetStdHandle(STD_ERROR_HANDLE), &mut info) == 0 {
+                return None;
+            }
+            let columns = i32::from(info.srWindow.Right) - i32::from(info.srWindow.Left) + 1;
+            usize::try_from(columns).ok().filter(|&c| c > 0)
+        }
+    }
+}
+
 #[cfg(unix)]
 mod unix {
     use super::*;

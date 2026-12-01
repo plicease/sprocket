@@ -21,8 +21,10 @@ use crate::transport::Transport;
 const ESCAPE_WAIT: Duration = Duration::from_millis(100);
 /// Longest line of text accepted.
 const MAX_TEXT: usize = 120;
-/// Longest choice shown, so that it stays on one line of the terminal.
-const MAX_SHOWN: usize = 64;
+/// Terminal width assumed when the real one is not known.
+pub const DEFAULT_WIDTH: usize = 80;
+/// Fewest characters of a choice shown, however narrow the terminal.
+const MIN_SHOWN: usize = 8;
 
 /// A key, as far as the questions care.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,11 +44,25 @@ pub enum Key {
 pub struct Prompter<'a> {
     keys: &'a mut dyn Transport,
     out: &'a mut dyn Write,
+    /// Columns of the terminal: a choice is redrawn in place only while it
+    /// stays on one line.
+    width: usize,
 }
 
 impl<'a> Prompter<'a> {
+    /// A prompter for a terminal [`DEFAULT_WIDTH`] columns wide.
     pub fn new(keys: &'a mut dyn Transport, out: &'a mut dyn Write) -> Self {
-        Self { keys, out }
+        Self {
+            keys,
+            out,
+            width: DEFAULT_WIDTH,
+        }
+    }
+
+    /// The same, for a terminal `width` columns wide.
+    pub fn with_width(mut self, width: usize) -> Self {
+        self.width = width;
+        self
     }
 
     fn byte(&mut self, timeout: Duration) -> io::Result<Option<u8>> {
@@ -111,25 +127,17 @@ impl<'a> Prompter<'a> {
             return Ok(None);
         }
         let mut at = initial.min(items.len() - 1);
-        let hint = if items.len() > 1 {
-            "  (Left/Right, Enter)"
-        } else {
-            "  (Enter)"
-        };
         loop {
-            let shown = shorten(&items[at]);
-            let position = if items.len() > 1 {
-                format!(" [{}/{}]", at + 1, items.len())
-            } else {
-                String::new()
-            };
-            // Back to the start of the line, then erase it.
-            self.write(&format!("\r\x1b[K{question} < {shown} >{position}{hint}"))?;
+            let line = selector_line(question, &items[at], at, items.len(), self.width);
+            // Back to the start of the line, then erase it: the line never
+            // reaches the last column, so it never wraps onto another.
+            self.write(&format!("\r\x1b[K{line}"))?;
             match self.key()? {
                 Key::Left => at = (at + items.len() - 1) % items.len(),
                 Key::Right | Key::Char(' ') => at = (at + 1) % items.len(),
                 Key::Enter => {
-                    self.write(&format!("\r\x1b[K{question} {shown}\r\n"))?;
+                    // The whole choice, however long, once it is final.
+                    self.write(&format!("\r\x1b[K{question} {}\r\n", items[at]))?;
                     return Ok(Some(at));
                 }
                 Key::Cancel => {
@@ -179,14 +187,62 @@ impl<'a> Prompter<'a> {
     }
 }
 
-/// A choice cut to fit one line.
-fn shorten(text: &str) -> String {
-    if text.chars().count() <= MAX_SHOWN {
+/// The line showing choice `at` of `count`, `item`, after `question`, in
+/// fewer than `width` columns. Parts are given up as space runs out: first
+/// the keys to press, then the middle of the choice (its start and end are
+/// what usually tell choices apart, such as a file name's description),
+/// and last the end of the question. The position (`[2/3]`) is kept.
+pub fn selector_line(question: &str, item: &str, at: usize, count: usize, width: usize) -> String {
+    let budget = width.saturating_sub(1);
+    let len = |s: &str| s.chars().count();
+    let hint = if count > 1 {
+        "  (Left/Right, Enter)"
+    } else {
+        "  (Enter)"
+    };
+    let position = if count > 1 {
+        format!(" [{}/{count}]", at + 1)
+    } else {
+        String::new()
+    };
+    // " < " and " >" around the choice. The position stays whatever the
+    // width, so that choices shortened alike are still told apart.
+    let frame = len(question) + 5;
+    let hint = if frame + len(item) + len(&position) + hint.len() <= budget {
+        hint
+    } else {
+        ""
+    };
+    let room = budget.saturating_sub(frame + len(&position));
+    let (question, room) = if room >= MIN_SHOWN.min(len(item)) {
+        (question.to_string(), room)
+    } else {
+        // Too narrow even for that: shorten the question too.
+        let keep = budget.saturating_sub(5 + len(&position) + MIN_SHOWN + 3);
+        let q: String = question.chars().take(keep).collect();
+        (format!("{q}..."), MIN_SHOWN)
+    };
+    format!(
+        "{question} < {} >{position}{hint}",
+        middle(item, room.max(1))
+    )
+}
+
+/// `text` in at most `room` characters, its middle replaced by `...`.
+fn middle(text: &str, room: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= room {
         return text.to_string();
     }
-    let mut short: String = text.chars().take(MAX_SHOWN - 3).collect();
-    short.push_str("...");
-    short
+    if room <= 3 {
+        return chars[..room].iter().collect();
+    }
+    let tail = (room - 3) / 2;
+    let head = room - 3 - tail;
+    let mut out: String = chars[..head].iter().collect();
+    out.push_str("...");
+    out.extend(&chars[chars.len() - tail..]);
+    out
 }
 
 #[cfg(test)]
@@ -249,10 +305,79 @@ mod tests {
     }
 
     #[test]
-    fn long_choices_are_shortened() {
-        let long = items(&[&"x".repeat(100)]);
-        let (_, out) = typed(b"\r", |p| p.choose("Disk:", &long, 0));
-        assert!(out.contains(&format!("< {}... >  (Enter)", "x".repeat(61))));
+    fn long_choices_are_shortened_in_the_middle() {
+        let long = format!("start{}end", "x".repeat(100));
+        let items = items(&[&long, "short"]);
+        let (_, out) = typed(b"\r", |p| p.choose("Disk:", &items, 0));
+        // At 80 columns: no hint, the position, and both ends of the choice.
+        let drawn = out.split("\r\x1b[K").nth(1).unwrap();
+        assert_eq!(drawn.chars().count(), 79);
+        assert!(drawn.starts_with("Disk: < startxxx") && drawn.ends_with("xxxend > [1/2]"));
+        assert!(drawn.contains("..."));
+        // The final line has the whole choice.
+        assert!(out.ends_with(&format!("Disk: {long}\r\n")));
+    }
+
+    #[test]
+    fn every_line_fits_however_narrow() {
+        let names = [
+            "miles-disc-1440k-1A2B-3C4D-disk-1-of-3-the-long-description.img",
+            "miles-disc-1440k-1A2B-3C4D-disk-2-of-3-the-long-description.img",
+            "x",
+        ];
+        for width in [10, 20, 30, 40, 60, 80, 132] {
+            for (at, name) in names.iter().enumerate() {
+                for question in [
+                    "Image:",
+                    "A question that is rather long for a narrow terminal:",
+                ] {
+                    let line = selector_line(question, name, at, names.len(), width);
+                    assert!(
+                        line.chars().count() < width.max(MIN_SHOWN + 18),
+                        "{width}: {line:?}"
+                    );
+                    assert!(line.contains(" < ") && line.contains(" >"), "{line:?}");
+                }
+            }
+            // Two names that differ only near their end stay apart.
+            let a = selector_line("Image:", names[0], 0, 3, width);
+            let b = selector_line("Image:", names[1], 1, 3, width);
+            assert_ne!(a, b, "{width}");
+            assert!(a.contains("[1/3]") && b.contains("[2/3]"), "{a:?} {b:?}");
+        }
+        // Wide enough: everything.
+        assert_eq!(
+            selector_line("Baud rate:", "9600", 4, 9, 80),
+            "Baud rate: < 9600 > [5/9]  (Left/Right, Enter)"
+        );
+        // Narrower: the keys go first, then the position.
+        assert_eq!(
+            selector_line("Baud rate:", "9600", 4, 9, 40),
+            "Baud rate: < 9600 > [5/9]"
+        );
+        assert_eq!(middle("abcdefghij", 7), "ab...ij");
+    }
+
+    #[test]
+    fn redrawn_lines_fit_the_terminal() {
+        let names = items(&[&"y".repeat(50), &"z".repeat(50)]);
+        let (mut user, mut terminal) = memory_pair();
+        user.write_all(b"\x1b[C\r").unwrap();
+        drop(user);
+        let mut out = Vec::new();
+        let chosen = Prompter::new(&mut terminal, &mut out)
+            .with_width(40)
+            .choose("Pick:", &names, 0)
+            .unwrap();
+        assert_eq!(chosen, Some(1));
+        let out = String::from_utf8(out).unwrap();
+        let drawn: Vec<&str> = out.split("\r\x1b[K").filter(|l| !l.is_empty()).collect();
+        // Two redraws, each under 40 columns, then the whole choice.
+        assert!(
+            drawn[..2].iter().all(|l| l.chars().count() < 40),
+            "{drawn:?}"
+        );
+        assert_eq!(drawn[2], format!("Pick: {}\r\n", "z".repeat(50)));
     }
 
     #[test]

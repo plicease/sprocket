@@ -80,7 +80,8 @@ pub fn run(mut args: ImageArgs) -> anyhow::Result<()> {
 fn with_prompter<T>(f: impl FnOnce(&mut Prompter) -> io::Result<T>) -> anyhow::Result<T> {
     let mut terminal = Terminal::new().context("cannot set up the terminal")?;
     let mut err = io::stderr();
-    let result = f(&mut Prompter::new(&mut terminal, &mut err));
+    let width = sprocket::terminal::width().unwrap_or(sprocket::prompt::DEFAULT_WIDTH);
+    let result = f(&mut Prompter::new(&mut terminal, &mut err).with_width(width));
     drop(terminal);
     Ok(result?)
 }
