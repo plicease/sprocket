@@ -527,8 +527,10 @@ fn source_of(
 /// For a strict resume, before anything is read or written: the server
 /// must advertise the machine's name recorded in `map`, and the disk now
 /// described by `now` must be of the same kind, in the same drive, with
-/// the same volumes where both say; and `map` must have a fingerprint to
-/// check the disk's contents against.
+/// the same volumes and extended partition; and `map` must have a
+/// fingerprint to check the disk's contents against. A BIOS drive or
+/// volumes the map records must still be reported; ones it does not
+/// record (a client that never reported them) are not compared.
 pub fn verify(map: &Map, now: &Source) -> Result<(), Error> {
     let was = &map.source;
     let unverified = |why: String| Err(Error::Unverified(why));
@@ -539,28 +541,54 @@ pub fn verify(map: &Map, now: &Source) -> Result<(), Error> {
             was.kind, now.device, now.kind
         ));
     }
-    if let (Some(a), Some(b)) = (was.bios_drive, now.bios_drive)
-        && a != b
-    {
-        return unverified(format!(
-            "the disk was in BIOS drive {a:02X}h, and device {} is now drive {b:02X}h",
-            now.device
-        ));
+    // What was recorded must still be reported: a client that no longer
+    // says cannot be checked. What was never recorded is not compared.
+    match (was.bios_drive, now.bios_drive) {
+        (Some(a), Some(b)) if a != b => {
+            return unverified(format!(
+                "the disk was in BIOS drive {a:02X}h, and device {} is now drive {b:02X}h",
+                now.device
+            ));
+        }
+        (Some(a), None) => {
+            return unverified(format!(
+                "the disk was in BIOS drive {a:02X}h, and device {} no longer reports its drive",
+                now.device
+            ));
+        }
+        _ => {}
     }
-    if let (Some(a), Some(b)) = (&was.volumes, &now.volumes)
-        && (a != b || was.extended_partition != now.extended_partition)
-    {
-        let show = |v: &[Option<String>]| {
-            v.iter()
-                .map(|s| s.as_deref().unwrap_or("none"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        return unverified(format!(
-            "the disk's volume serial numbers were [{}], and are now [{}]",
-            show(a),
-            show(b)
-        ));
+    let show = |v: &[Option<String>], extended: bool| {
+        let mut text = v
+            .iter()
+            .map(|s| s.as_deref().unwrap_or("none"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if extended {
+            text.push_str(if v.is_empty() {
+                "an extended partition"
+            } else {
+                ", and an extended partition"
+            });
+        }
+        format!("[{text}]")
+    };
+    match (&was.volumes, &now.volumes) {
+        (Some(a), Some(b)) if a != b || was.extended_partition != now.extended_partition => {
+            return unverified(format!(
+                "the disk's volumes were {}, and are now {}",
+                show(a, was.extended_partition),
+                show(b, now.extended_partition)
+            ));
+        }
+        (Some(a), None) => {
+            return unverified(format!(
+                "the disk's volumes were {}, and device {} no longer reports its volumes",
+                show(a, was.extended_partition),
+                now.device
+            ));
+        }
+        _ => {}
     }
     if map.fingerprint.is_empty() {
         return unverified(
@@ -1768,44 +1796,78 @@ mod tests {
             );
             disk
         };
+        let plain = || MemoryDisk::new(100, 512, None);
+        let with_volumes = |serials: &[u32], extended: bool| {
+            Arc::new(plain().with_volumes(Volumes {
+                serials: serials.to_vec(),
+                extended,
+            }))
+        };
+        let forgetful = || {
+            let disk = plain().with_volumes(Volumes::new(&[5]));
+            disk.forget();
+            Arc::new(disk)
+        };
+        let miles = Some("miles");
+        // What it is; the disk imaged and by which server; the disk
+        // resumed and by which server.
         type Case = (
             &'static str,
+            Arc<MemoryDisk>,
             Option<&'static str>,
             Arc<MemoryDisk>,
             Option<&'static str>,
         );
         let cases: Vec<Case> = vec![
-            ("another machine", Some("miles"), named(), Some("julian")),
-            ("a server without a name", Some("miles"), named(), None),
-            ("a map without the machine", None, named(), Some("miles")),
+            ("another machine", named(), miles, named(), Some("julian")),
+            ("a server without a name", named(), miles, named(), None),
+            ("a map without the machine", named(), None, named(), miles),
             (
                 "another disk",
-                Some("miles"),
-                Arc::new(MemoryDisk::new(100, 512, None).with_seed(1000)),
-                Some("miles"),
+                named(),
+                miles,
+                Arc::new(plain().with_seed(1000)),
+                miles,
             ),
             (
                 "an unreadable fingerprint",
-                Some("miles"),
+                named(),
+                miles,
                 failing(),
-                Some("miles"),
+                miles,
             ),
             (
                 "other volumes",
-                Some("miles"),
-                Arc::new(MemoryDisk::new(100, 512, None).with_volumes(Volumes::new(&[7]))),
-                Some("miles"),
+                with_volumes(&[5], false),
+                miles,
+                with_volumes(&[7], false),
+                miles,
+            ),
+            (
+                "an extended partition now",
+                with_volumes(&[5], false),
+                miles,
+                with_volumes(&[5], true),
+                miles,
+            ),
+            (
+                "no extended partition now",
+                with_volumes(&[5], true),
+                miles,
+                with_volumes(&[5], false),
+                miles,
+            ),
+            (
+                "drive and volumes no longer reported",
+                with_volumes(&[5], false),
+                miles,
+                forgetful(),
+                miles,
             ),
         ];
-        for (what, imaged_by, disk, resumed_by) in cases {
+        for (what, first, imaged_by, disk, resumed_by) in cases {
             let tmp = tempfile::tempdir().unwrap();
             let image = tmp.path().join("disk.img");
-            let first = Arc::new(MemoryDisk::new(100, 512, None).with_volumes(Volumes::new(&[5])));
-            let first = if what == "other volumes" {
-                first
-            } else {
-                named()
-            };
             interrupted(&first, &image, imaged_by);
             // A stale manifest and a reread log beside it, and an image
             // shorter than the disk: none may change.
@@ -1827,6 +1889,38 @@ mod tests {
             );
             assert_eq!(snapshot(&image), before, "{what}");
         }
+    }
+
+    #[test]
+    fn a_strict_resume_checks_again_after_a_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("disk.img");
+        let disk = Arc::new(MemoryDisk::new(100, 512, None).with_volumes(Volumes::new(&[5])));
+        interrupted(&disk, &image, Some("miles"));
+        // A unit after the crash takes so long that the link restarts,
+        // and the client then no longer reports the disk's drive or
+        // volumes.
+        disk.fault(90, Fault::Forget(Duration::from_millis(1500)));
+        let mut opts = strict();
+        opts.session.response_timeout = Some(Duration::from_millis(100));
+        opts.session.storage_timeout = Duration::from_millis(100);
+        let (mut link, server) = serve_named(disk.clone(), 4090, Some("miles"));
+        let mut at_restart = None;
+        let result = capture(&mut link, &image, &opts, &mut never, &mut |e| {
+            if let Event::LinkLost(_) = e {
+                at_restart = Some(snapshot(&image));
+            }
+        });
+        drop(link);
+        server.join().unwrap();
+        assert!(
+            matches!(&result, Err(Error::Unverified(why)) if why.contains("no longer reports")),
+            "{result:?}"
+        );
+        // Nothing written after the restart: no more units, no manifest.
+        let at_restart = at_restart.expect("the link was restarted");
+        assert_eq!(snapshot(&image), at_restart);
+        assert!(!Paths::new(&image).manifest.exists());
     }
 
     #[test]
