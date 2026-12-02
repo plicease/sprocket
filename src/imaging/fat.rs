@@ -427,6 +427,32 @@ impl Bpb {
                     .to_string(),
             );
         }
+        if big {
+            // BPB_ExtFlags: bits 0-3 the active FAT, bit 7 set when only that
+            // one is kept up to date; the rest reserved. Without mirroring the
+            // other copies may be stale, and which one counts rests on a
+            // single field: not trusted for now.
+            let flags = u16_at(b, 0x28);
+            let active = u32::from(flags & 0x0F);
+            if flags & !0x008F != 0 {
+                return Err(format!(
+                    "its boot sector's FAT32 flags ({flags:04X}h) set reserved bits"
+                ));
+            }
+            if active >= fats {
+                return Err(format!(
+                    "its boot sector's FAT32 flags ({flags:04X}h) make FAT {} active, of {fats}",
+                    active + 1
+                ));
+            }
+            if flags & 0x0080 != 0 {
+                return Err(format!(
+                    "its boot sector's FAT32 flags ({flags:04X}h) turn off mirroring, so only \
+                     FAT {} is kept up to date; allocated mode does not yet read one FAT alone",
+                    active + 1
+                ));
+            }
+        }
         let bps = u64::from(bytes_per_sector);
         let root_units = (u64::from(root_entries) * 32).div_ceil(bps);
         let data_start = u64::from(reserved) + u64::from(fats) * u64::from(fat_units) + root_units;
@@ -643,6 +669,8 @@ pub(crate) mod build {
         pub root_entries: u16,
         pub fat_units: u32,
         pub media: u8,
+        /// FAT32's `BPB_ExtFlags`.
+        pub ext_flags: u16,
     }
 
     impl Layout {
@@ -657,6 +685,7 @@ pub(crate) mod build {
                 root_entries: 224,
                 fat_units: 9,
                 media: 0xF0,
+                ext_flags: 0,
             }
         }
 
@@ -671,6 +700,7 @@ pub(crate) mod build {
                 root_entries: 512,
                 fat_units: (total / 4 * 2).div_ceil(512) + 1,
                 media: 0xF8,
+                ext_flags: 0,
             }
         }
 
@@ -686,6 +716,7 @@ pub(crate) mod build {
                 root_entries: 0,
                 fat_units: (total * 4).div_ceil(512) + 1,
                 media: 0xF8,
+                ext_flags: 0,
             }
         }
 
@@ -733,6 +764,7 @@ pub(crate) mod build {
         boot[0x1C..0x20].copy_from_slice(&hidden.to_le_bytes());
         if l.fat == Fat::Fat32 {
             boot[0x24..0x28].copy_from_slice(&l.fat_units.to_le_bytes());
+            boot[0x28..0x2A].copy_from_slice(&l.ext_flags.to_le_bytes());
             boot[0x2C..0x30].copy_from_slice(&2u32.to_le_bytes());
         } else {
             boot[0x16..0x18].copy_from_slice(&(l.fat_units as u16).to_le_bytes());
@@ -1131,6 +1163,51 @@ mod tests {
         }
         let mut m = Memory::new(bytes);
         assert!(refused(run(&mut m, false)).contains("root directory's cluster 2 is free"));
+    }
+
+    #[test]
+    fn fat32_without_mirroring_or_with_bad_flags_is_refused() {
+        let check = |flags: u16, change: &dyn Fn(&mut Memory, &Layout), why: &str| {
+            let l = Layout {
+                ext_flags: flags,
+                ..Layout::fat32(140_000)
+            };
+            let mut m = Memory::new(build::volume(&l, &[3], 0));
+            change(&mut m, &l);
+            let got = refused(run(&mut m, false));
+            assert!(
+                got.contains(why),
+                "flags {flags:04X}h: {got:?} lacks {why:?}"
+            );
+        };
+        let nothing = |_: &mut Memory, _: &Layout| {};
+        // Mirroring off, FAT 2 active, and the copies differ: FAT 1, which
+        // would be stale, allocates nothing past the root.
+        let diverged = |m: &mut Memory, l: &Layout| {
+            let fat1 = (u32::from(l.reserved) * 512) as usize;
+            build::set(&mut m.bytes[fat1..], Fat::Fat32, 3, 0);
+        };
+        check(0x0081, &diverged, "turn off mirroring, so only FAT 2");
+        // Mirroring off, and the active FAT unreadable.
+        let unreadable = |m: &mut Memory, l: &Layout| {
+            m.bad.insert(u32::from(l.reserved));
+        };
+        check(0x0080, &unreadable, "turn off mirroring, so only FAT 1");
+        // An active FAT that does not exist, with mirroring off or on.
+        check(0x0083, &nothing, "make FAT 4 active, of 2");
+        check(0x0002, &nothing, "make FAT 3 active, of 2");
+        // Reserved bits.
+        check(0x0100, &nothing, "set reserved bits");
+        check(0x0040, &nothing, "set reserved bits");
+        // Mirrored, the active-FAT bits are ignored, as the specification
+        // says, and every copy is read.
+        let l = Layout {
+            ext_flags: 0x0001,
+            ..Layout::fat32(140_000)
+        };
+        let mut m = Memory::new(build::volume(&l, &[3], 0));
+        let plan = run(&mut m, false).unwrap();
+        assert_eq!(plan.volumes[0].free_clusters, l.clusters() - 2);
     }
 
     #[test]
