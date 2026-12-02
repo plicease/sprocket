@@ -17,7 +17,7 @@
 //! (`NAME.img.reads`). A captured unit whose reread fails keeps its data,
 //! and the failure is recorded beside it, making it suspect.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -1120,10 +1120,10 @@ impl<'o> Capture<'o> {
             capture: self,
             session,
             events,
-            used: Vec::new(),
+            relied: BTreeSet::new(),
         };
         let planned = fat::plan(&mut planner, disk);
-        let used = std::mem::take(&mut planner.used);
+        let relied = std::mem::take(&mut planner.relied);
         let plan = match planned {
             Ok(plan) => plan,
             Err(fat::Error::Read(Stop::Lost(why))) => return Ok(Some(why)),
@@ -1135,7 +1135,7 @@ impl<'o> Capture<'o> {
         };
         // The map must hold every unit read before it is told what to skip.
         self.flush()?;
-        let checks = self.checks(&used)?;
+        let checks = self.checks(&relied)?;
         let before = self.map.counts().skipped;
         self.map.skip(&plan.skip);
         self.map.plan = Some(map::Plan {
@@ -1153,38 +1153,36 @@ impl<'o> Capture<'o> {
         Ok(None)
     }
 
-    /// The hashes of the runs of units in `used` that the plan relied on:
-    /// those captured cleanly. (Units that were not are never relied on:
-    /// their clusters are read, or the plan was refused.)
-    fn checks(&mut self, used: &[(u32, u32)]) -> Result<Vec<map::Check>, Error> {
-        let mut used = used.to_vec();
-        used.sort_unstable();
-        let mut merged: Vec<(u32, u32)> = Vec::new();
-        for (start, end) in used {
-            match merged.last_mut() {
-                Some(last) if start <= last.1 => last.1 = last.1.max(end),
-                _ => merged.push((start, end)),
-            }
-        }
-        let mut checks = Vec::new();
-        for (start, end) in merged {
-            let mut run: Option<(u32, Vec<u8>)> = None;
-            for unit in start..end.min(self.map.units()) + 1 {
-                let relied = unit < end.min(self.map.units()) && trusted(&self.map.get(unit));
-                match (relied, run.as_mut()) {
-                    (true, Some((_, data))) => data.extend(self.read_unit(unit)?),
-                    (true, None) => run = Some((unit, self.read_unit(unit)?)),
-                    (false, _) => {
-                        if let Some((first, data)) = run.take() {
-                            checks.push(map::Check {
-                                start: first,
-                                end: unit,
-                                sha256: manifest::sha256(&data),
-                            });
-                        }
+    /// The hashes of the runs of consecutive units the plan relied on,
+    /// as the image holds them (the same bytes the planner was given).
+    fn checks(&mut self, relied: &BTreeSet<u32>) -> Result<Vec<map::Check>, Error> {
+        let mut checks: Vec<map::Check> = Vec::new();
+        let mut run: Option<(u32, u32, Vec<u8>)> = None;
+        for &unit in relied {
+            let data = self.read_unit(unit)?;
+            match run.as_mut() {
+                Some((_, end, bytes)) if *end == unit => {
+                    bytes.extend(data);
+                    *end += 1;
+                }
+                _ => {
+                    if let Some((start, end, bytes)) = run.take() {
+                        checks.push(map::Check {
+                            start,
+                            end,
+                            sha256: manifest::sha256(&bytes),
+                        });
                     }
+                    run = Some((unit, unit + 1, data));
                 }
             }
+        }
+        if let Some((start, end, bytes)) = run {
+            checks.push(map::Check {
+                start,
+                end,
+                sha256: manifest::sha256(&bytes),
+            });
         }
         Ok(checks)
     }
@@ -1636,8 +1634,10 @@ struct Planner<'a, 'o, 's> {
     capture: &'a mut Capture<'o>,
     session: &'a mut Session<'s>,
     events: &'a mut dyn FnMut(&Event),
-    /// Every range of units asked for: what the plan relied on.
-    used: Vec<(u32, u32)>,
+    /// The units given to the planner as bytes it may rely on: read
+    /// cleanly in this run, or captured cleanly before and read again the
+    /// same. What it asked for and got as unreadable is not among them.
+    relied: BTreeSet<u32>,
 }
 
 impl Planner<'_, '_, '_> {
@@ -1687,7 +1687,6 @@ impl fat::Reader for Planner<'_, '_, '_> {
 
     fn read(&mut self, start: u32, count: u32) -> Result<Vec<Option<Vec<u8>>>, Stop> {
         let end = start.saturating_add(count);
-        self.used.push((start, end));
         let units = self.capture.map.units();
         let mut out = Vec::with_capacity(count as usize);
         let mut unit = start;
@@ -1760,6 +1759,12 @@ impl fat::Reader for Planner<'_, '_, '_> {
                 c.flush().map_err(Stop::Failed)?;
             }
         }
+        self.relied.extend(
+            out.iter()
+                .enumerate()
+                .filter(|(_, u)| u.is_some())
+                .map(|(i, _)| start + i as u32),
+        );
         Ok(out)
     }
 }
@@ -3398,6 +3403,63 @@ mod tests {
         let (result, _) = run(&disk, &image, &options(), &mut never);
         assert!(result.unwrap().complete);
         assert_eq!(peak(), 0);
+    }
+
+    #[test]
+    fn metadata_that_does_not_reread_cleanly_is_not_checked_later() {
+        // Unit 5 (unit 4 of FAT 1) was captured cleanly in an earlier run
+        // (planning interrupted, or a raw image), and fails when read
+        // again to plan: its clusters are kept, it is left out of the
+        // checks, and a later resume does not fail over it.
+        let earlier: [&dyn Fn(&Arc<MemoryDisk>, &Path); 2] = [
+            &|disk, image| allocated_and_halted(disk, image, 3),
+            &|disk, image| {
+                let crashing = Options {
+                    halt_after: Some(10),
+                    ..options()
+                };
+                let (result, _) = run(disk, image, &crashing, &mut never);
+                assert!(matches!(result, Err(Error::Halted)), "{result:?}");
+            },
+        ];
+        for (i, earlier) in earlier.iter().enumerate() {
+            let tmp = tempfile::tempdir().unwrap();
+            let image = tmp.path().join("floppy.img");
+            let disk = floppy(&[]);
+            earlier(&disk, &image);
+            let map = Map::load(&Paths::new(&image).map).unwrap();
+            assert!(trusted(&map.get(5)), "{i}");
+            disk.fault(
+                5,
+                Fault::Fail {
+                    code: 0x10,
+                    times: u32::MAX,
+                },
+            );
+            let (result, _) = run(&disk, &image, &allocated(), &mut never);
+            let summary = result.unwrap();
+            assert!(summary.complete, "{i}: {summary:?}");
+            let map = Map::load(&summary.paths.map).unwrap();
+            let checks = &map.plan.as_ref().unwrap().checks;
+            assert!(
+                checks.iter().all(|c| !(c.start..c.end).contains(&5)),
+                "{i}: {checks:?}"
+            );
+            // The rest of the boot sector and FATs are checked.
+            let checked: u32 = checks.iter().map(|c| c.end - c.start).sum();
+            assert_eq!(checked, 18, "{i}: {checks:?}");
+            let expected = fingerprinted_and(&map, 1365..=1706);
+            let read_before: Vec<u32> = kept_clusters(&map)
+                .into_iter()
+                .filter(|n| !expected.contains(n))
+                .collect();
+            // Besides those, only clusters a raw run read before are kept.
+            assert!(i == 1 || read_before.is_empty(), "{i}: {read_before:?}");
+
+            let (result, events) = run(&disk, &image, &options(), &mut never);
+            assert!(result.unwrap().complete, "{i}");
+            assert!(events.contains(&Event::CheckingPlan { units: 18 }), "{i}");
+        }
     }
 
     #[test]
