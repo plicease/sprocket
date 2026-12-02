@@ -929,6 +929,17 @@ fn run_capture(
                 line(&format!("unit {unit} could not be read (code {code:#06x})"))
             }
             capture::Event::LinkLost(why) => line(&format!("{why}; restarting the link")),
+            capture::Event::Planning => {
+                line("allocated mode: reading the partition table and FATs to find free clusters")
+            }
+            capture::Event::Planned { volumes, skipped } => {
+                for v in volumes {
+                    line(&format!("found {}", v.describe()));
+                }
+                line(&format!(
+                    "skipping {skipped} units of free clusters; they will read as zeros"
+                ));
+            }
             capture::Event::Recovering { pass, units } => line(&format!(
                 "recovery pass {pass}: rereading {units} failed, suspect or conflicting units"
             )),

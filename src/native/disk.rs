@@ -189,6 +189,10 @@ pub(crate) mod memory {
         pub drive: Option<Geometry>,
         /// Volumes, reported in `meta` as a DOS client does.
         pub volumes: Option<Volumes>,
+        /// What the disk holds; without it, each unit holds a stamp of its
+        /// number.
+        pub contents: Option<Vec<u8>>,
+        pub kind: DiskKind,
         faults: Mutex<HashMap<u32, Fault>>,
         /// Its BIOS drive and volumes are no longer reported.
         forgotten: std::sync::atomic::AtomicBool,
@@ -207,6 +211,8 @@ pub(crate) mod memory {
                 seed: 0,
                 drive: None,
                 volumes: None,
+                contents: None,
+                kind: DiskKind::Fixed,
                 faults: Mutex::new(HashMap::new()),
                 forgotten: std::sync::atomic::AtomicBool::new(false),
                 reads: Mutex::new(Vec::new()),
@@ -226,6 +232,21 @@ pub(crate) mod memory {
 
         pub fn with_volumes(mut self, volumes: Volumes) -> Self {
             self.volumes = Some(volumes);
+            self
+        }
+
+        /// A disk holding `bytes`, a whole number of units.
+        pub fn with_contents(mut self, bytes: Vec<u8>) -> Self {
+            assert_eq!(
+                bytes.len(),
+                self.units as usize * usize::from(self.unit_size)
+            );
+            self.contents = Some(bytes);
+            self
+        }
+
+        pub fn removable(mut self) -> Self {
+            self.kind = DiskKind::Removable;
             self
         }
 
@@ -251,6 +272,10 @@ pub(crate) mod memory {
 
         /// The contents of unit `unit` when it reads cleanly.
         pub fn unit(&self, unit: u32) -> Vec<u8> {
+            if let Some(bytes) = &self.contents {
+                let size = usize::from(self.unit_size);
+                return bytes[unit as usize * size..][..size].to_vec();
+            }
             stamp(unit.wrapping_add(self.seed), usize::from(self.unit_size))
         }
 
@@ -278,7 +303,7 @@ pub(crate) mod memory {
         fn describe(&self) -> Descriptor {
             Descriptor {
                 device: 0,
-                kind: DiskKind::Fixed,
+                kind: self.kind,
                 addressing: if self.linear { LINEAR } else { 0 }
                     | if self.geometry.is_some() { CHS } else { 0 },
                 unit_size: self.unit_size,
