@@ -26,7 +26,7 @@ The file has a section for each command, named after it: `[send]`, `[serve]`, `[
 | Text | `port`, `name` | `port = "/dev/ttyS0"` |
 | Numbers | `baud`, `wait`, `idle`, `pings`, `retries`, `max_units`, `recover`, `device` | `baud = 38400` |
 | Paths | `root`, `trace`, `output`, `file` | `root = "/srv/sprocket"` |
-| Choices | `mode`, `editing`, `protocol` | `mode = "terminal"`, `editing = "off"`, `protocol = "xmodem-1k"` |
+| Choices | `mode`, `editing`, `protocol` | `mode = "terminal"` (`[serve]`), `mode = "allocated"` (`[image]`), `editing = "off"`, `protocol = "xmodem-1k"` |
 | Flags | `writable`, `list`, `yes` | `writable = true` |
 | Lists | `disk` | `disk = ["a.img", "b.img"]` |
 | Geometry | `geometry` | `geometry = "80/2/18"` |
@@ -61,7 +61,7 @@ The checks that apply on the command line apply to the file as well, and to opti
 - `image`: `geometry` and `format` cannot both be in the file. Either one on the command line replaces both of the file's, so `--format 720` overrides `geometry = "80/2/18"`.
 - `serve`: `name` needs native mode.
 - `image`: with `--ask`, the file's `list`, `output` and `yes` are ignored, as the image is named and confirmed interactively; the file's `device` is where the choice of disk starts, and its `port` and `baud` are where those choices start. Only options given on the command line are used without asking.
-- `image`: with `--resume`, the file's `device`, `output`, `geometry`, `format`, `list = true` or `yes = true` is an error naming the key, as the image's map says where and how it is imaged, and an unverified disk is never accepted; the file's `port` and `baud` are where those choices start, its `retries` and `recover` where the choices of retries and passes start, and `wait`, `max_units` and `trace` apply.
+- `image`: with `--resume`, the file's `device`, `output`, `geometry`, `format`, `mode`, `list = true` or `yes = true` is an error naming the key, as the image's map says where and how it is imaged, and an unverified disk is never accepted; the file's `port` and `baud` are where those choices start, its `retries` and `recover` where the choices of retries and passes start, and `wait`, `max_units` and `trace` apply.
 - `image`: `list = true` cannot be in the file alongside `device` or `output`. `--list` on the command line ignores the file's `device` and `output`, so a file set up for imaging can still list disks; `--device` or `--output` on the command line ignores the file's `list`.
 
 ### Errors
