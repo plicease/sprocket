@@ -18,7 +18,8 @@ use serde::de::{self, Deserializer};
 
 use crate::native::storage::Geometry;
 use crate::{
-    ClientArgs, Command, HelloArgs, ImageArgs, Mode, Protocol, SendArgs, ServeArgs, Switch,
+    ClientArgs, Command, HelloArgs, ImageArgs, ImageMode, Mode, Protocol, SendArgs, ServeArgs,
+    Switch,
 };
 
 /// The whole file. Every section is checked, whichever command runs.
@@ -105,6 +106,8 @@ struct Image {
     #[serde(default, deserialize_with = "format")]
     format: Option<Geometry>,
     recover: Option<u32>,
+    #[serde(default, deserialize_with = "value_enum")]
+    mode: Option<ImageMode>,
     yes: Option<bool>,
     trace: Option<PathBuf>,
 }
@@ -227,6 +230,9 @@ fn image(l: &Layer, a: &mut ImageArgs, c: Image) -> anyhow::Result<()> {
     l.set("max_units", &mut a.max_units, c.max_units);
     l.set("recover", &mut a.recover, c.recover);
     l.set_opt("trace", &mut a.trace, c.trace);
+    if !a.resume {
+        l.set_opt("mode", &mut a.mode, c.mode);
+    }
 
     // --ask names the file itself and always asks, so it ignores the
     // file's list, output and yes; the file's device is where its choice
@@ -245,14 +251,15 @@ fn image(l: &Layer, a: &mut ImageArgs, c: Image) -> anyhow::Result<()> {
             ("output", c.output.is_some()),
             ("geometry", c.geometry.is_some()),
             ("format", c.format.is_some()),
+            ("mode", c.mode.is_some()),
             ("list", c.list == Some(true)),
             ("yes", c.yes == Some(true)),
         ];
         if let Some((key, _)) = conflicts.iter().find(|(_, set)| *set) {
             anyhow::bail!(
                 "{key} in [image] conflicts with --resume, which resumes an image on the \
-                 device, by the geometry and into the file its progress map records, and \
-                 never continues unverified; remove it, or use another config file"
+                 device, by the geometry, in the mode and into the file its progress map \
+                 records, and never continues unverified; remove it, or use another config file"
             );
         }
         return Ok(());
@@ -562,6 +569,30 @@ mod tests {
     }
 
     #[test]
+    fn image_mode_from_config() {
+        let mode = |toml: &str, args: &[&str]| -> anyhow::Result<Option<crate::ImageMode>> {
+            let mut all = vec!["image", "--device", "0", "--output", "a.img"];
+            all.extend(args);
+            let Command::Image(a) = with(toml, &all)?.command else {
+                panic!()
+            };
+            Ok(a.mode)
+        };
+        let toml = "[image]\nmode = \"allocated\"\n";
+        assert_eq!(mode(toml, &[]).unwrap(), Some(crate::ImageMode::Allocated));
+        assert_eq!(
+            mode(toml, &["--mode", "raw"]).unwrap(),
+            Some(crate::ImageMode::Raw)
+        );
+        assert_eq!(mode("", &[]).unwrap(), None);
+        let e = mode("[image]\nmode = \"sparse\"\n", &[]).unwrap_err();
+        assert!(
+            format!("{e:#}").contains(r#"expected "raw", "allocated""#),
+            "{e:#}"
+        );
+    }
+
+    #[test]
     fn image_list_against_device_and_output() {
         let toml = "[image]\ndevice = 1\noutput = \"a.img\"\n";
         let Command::Image(a) = with(toml, &["image", "--list"]).unwrap().command else {
@@ -624,6 +655,7 @@ mod tests {
             "output = \"a.img\"",
             "geometry = \"80/2/18\"",
             "format = \"720\"",
+            "mode = \"allocated\"",
             "list = true",
             "yes = true",
         ] {
