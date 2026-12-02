@@ -7,8 +7,8 @@
 //! [`Reader`] that captures what it reads. It never follows a cluster
 //! chain or a directory: a cluster is allocated when its FAT entry is not
 //! zero, so lost chains, bad and reserved clusters are all kept. A cluster
-//! is free only when every copy of the FAT that could be read says so;
-//! where no copy could be read, it is kept.
+//! is free only when every copy of the FAT says so, each with the whole of
+//! its entry read: where any copy's entry could not be read, it is kept.
 //!
 //! Everything else is kept too: the partition tables, reserved sectors
 //! (boot sectors, FSInfo, backups), the FATs, FAT12/16 root directories,
@@ -585,12 +585,14 @@ fn volume<R: Reader>(
         }
         copies.push(copy);
     }
-    // Free only if some copy says so, and none says otherwise.
-    let free = |n: u32| {
-        let mut said = copies.iter().filter_map(|c| c.entry(bpb.fat, n)).peekable();
-        said.peek().is_some() && said.all(|v| v == 0)
-    };
-    if bpb.fat == Fat::Fat32 && free(bpb.root_cluster) {
+    // Free only if every copy's whole entry was read, and is zero: a copy
+    // that could not be read might be the one that allocates it.
+    let free = |n: u32| copies.iter().all(|c| c.entry(bpb.fat, n) == Some(0));
+    if bpb.fat == Fat::Fat32
+        && copies
+            .iter()
+            .any(|c| c.entry(bpb.fat, bpb.root_cluster) == Some(0))
+    {
         return refuse(format!(
             "{location}: its root directory's cluster {} is free in its FAT",
             bpb.root_cluster
@@ -970,26 +972,37 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_unreadable_fat_unit_keeps_its_clusters_unless_the_other_copy_reads() {
-        let l = Layout::floppy();
-        let mut m = Memory::new(build::volume(&l, &[], 0));
-        // Unit 3 of FAT 1 (unit 4), clusters 1024..1365: copy 2 reads.
-        m.bad.insert(4);
-        assert_eq!(run(&mut m, false).unwrap().skip, free_units(&l, 0, &[]));
-        // And unit 3 of FAT 2 (unit 13): nothing says they are free.
-        m.bad.insert(13);
-        let plan = run(&mut m, false).unwrap();
-        let kept: Vec<u32> = (2..l.clusters() + 2)
+    /// The clusters of a plan of `l` that are not skipped.
+    fn kept(l: &Layout, plan: &Plan) -> Vec<u32> {
+        (2..l.clusters() + 2)
             .filter(|&n| {
                 let u = l.cluster(n);
                 !plan.skip.iter().any(|&(s, e)| (s..e).contains(&u))
             })
-            .collect();
-        // Unit 3 is bytes 1536..2048: entry 1024 (at byte 1536) is the
-        // first in it, and 1365 (bytes 2047 and 2048) spans it and unit 4,
-        // which reads.
-        assert_eq!(kept, (1024..=1365).collect::<Vec<_>>());
+            .collect()
+    }
+
+    #[test]
+    fn an_unreadable_fat_unit_keeps_its_clusters_though_the_other_copy_reads() {
+        let l = Layout::floppy();
+        // Unit 3 of FAT 1 is unit 4; of FAT 2, unit 13. Unit 3 is bytes
+        // 1536..2048: entry 1024 (at byte 1536) is the first in it, and
+        // 1365 (bytes 2047 and 2048) spans it and unit 4 of the FAT.
+        let in_unit_3: Vec<u32> = (1024..=1365).collect();
+        for bad in [vec![4], vec![13], vec![4, 13]] {
+            let mut m = Memory::new(build::volume(&l, &[], 0));
+            m.bad.extend(&bad);
+            let plan = run(&mut m, false).unwrap();
+            assert_eq!(kept(&l, &plan), in_unit_3, "units {bad:?} unreadable");
+            let v = &plan.volumes[0];
+            assert_eq!(v.free_clusters, l.clusters() - in_unit_3.len() as u32);
+        }
+        // Unit 4 of FAT 2 (unit 14): 1365 spans units 3 and 4, so it is
+        // kept with the entries wholly in unit 4.
+        let mut m = Memory::new(build::volume(&l, &[], 0));
+        m.bad.insert(14);
+        let plan = run(&mut m, false).unwrap();
+        assert_eq!(kept(&l, &plan), (1365..=1706).collect::<Vec<_>>());
     }
 
     #[test]

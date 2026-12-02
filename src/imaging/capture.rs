@@ -2913,7 +2913,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let image = tmp.path().join("floppy.img");
         let disk = floppy(&[]);
-        // Unit 4 is unit 3 of the first FAT; the second copy reads.
+        // Unit 4 is unit 3 of the first FAT. The second copy reads, but
+        // cannot speak for the first.
         disk.fault(
             4,
             Fault::Fail {
@@ -2927,8 +2928,10 @@ mod tests {
         assert_eq!(summary.counts.failed, 1);
         let map = Map::load(&summary.paths.map).unwrap();
         assert_eq!(map.get(4).state, State::Failed);
-        // Copy 2 said the clusters were free.
+        // Copy 2 says the clusters in unit 3 are free, copy 1 cannot say,
+        // so they are read; those of other units are skipped.
         let l = fat::build::Layout::floppy();
-        assert_eq!(map.get(l.cluster(1100)).state, State::Skipped);
+        assert_eq!(map.get(l.cluster(1100)).state, State::Captured);
+        assert_eq!(map.get(l.cluster(1500)).state, State::Skipped);
     }
 }
