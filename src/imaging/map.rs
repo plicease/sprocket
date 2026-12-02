@@ -221,6 +221,24 @@ pub struct Print {
     pub sha256: String,
 }
 
+/// How an allocated image's free clusters were found.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Plan {
+    pub volumes: Vec<Volume>,
+    /// The partition tables, boot sectors and FATs the plan relied on, by
+    /// hash: read again from the disk, and compared, before an allocated
+    /// image is resumed.
+    pub checks: Vec<Check>,
+}
+
+/// Units `start..end`, read cleanly, whose bytes hash to `sha256`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Check {
+    pub start: u32,
+    pub end: u32,
+    pub sha256: String,
+}
+
 /// How units are chosen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -271,9 +289,9 @@ pub struct Map {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub naming: Option<Naming>,
     /// In allocated mode, once the disk's FATs have been read: the volumes
-    /// found, whose free clusters are skipped.
+    /// found, whose free clusters are skipped, and what was relied on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan: Option<Vec<Volume>>,
+    pub plan: Option<Plan>,
     ranges: Vec<Range>,
 }
 
@@ -666,20 +684,28 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("a.img.map");
         let mut map = Map::new(source(100), Mode::Allocated);
-        map.plan = Some(vec![Volume {
-            location: "disk".to_string(),
-            start: 0,
-            units: 100,
-            fat: super::super::fat::Fat::Fat12,
-            cluster_units: 1,
-            clusters: 80,
-            free_clusters: 70,
-        }]);
+        map.plan = Some(Plan {
+            volumes: vec![Volume {
+                location: "disk".to_string(),
+                start: 0,
+                units: 100,
+                fat: super::super::fat::Fat::Fat12,
+                cluster_units: 1,
+                clusters: 80,
+                free_clusters: 70,
+            }],
+            checks: vec![Check {
+                start: 0,
+                end: 7,
+                sha256: "ab".repeat(32),
+            }],
+        });
         map.skip(&[(30, 100)]);
         map.save(&path).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains(r#""mode":"allocated""#), "{text}");
         assert!(text.contains(r#""fat":"fat12""#), "{text}");
+        assert!(text.contains(r#""checks":[{"start":0,"end":7,"#), "{text}");
         assert_eq!(Map::load(&path).unwrap(), map);
     }
 

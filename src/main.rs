@@ -961,6 +961,10 @@ fn run_capture(
                 line(&format!("unit {unit} could not be read (code {code:#06x})"))
             }
             capture::Event::LinkLost(why) => line(&format!("{why}; restarting the link")),
+            capture::Event::CheckingPlan { units } => line(&format!(
+                "allocated mode: reading the {units} units of partition tables, boot sectors \
+                 and FATs again, to check they are unchanged"
+            )),
             capture::Event::Planning => {
                 line("allocated mode: reading the partition table and FATs to find free clusters")
             }

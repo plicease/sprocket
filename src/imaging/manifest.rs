@@ -12,8 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::fat::Volume;
-use super::map::{Map, Mode, Naming, Print, Source, State};
+use super::map::{Map, Mode, Naming, Plan, Print, Source, State};
 
 const FORMAT: &str = "sprocket-image";
 const VERSION: u32 = 1;
@@ -49,9 +48,10 @@ pub struct Manifest {
     /// image holds as zeros (sparse, where the host's filesystem allows).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<Span>,
-    /// In allocated mode, the FAT volumes whose free clusters were found.
+    /// In allocated mode, the FAT volumes whose free clusters were found,
+    /// and the hashes of the metadata that said so.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub plan: Option<Vec<Volume>>,
+    pub plan: Option<Plan>,
     pub fingerprint: Vec<Print>,
     /// Times the operator chose to continue although the source could not
     /// be verified as the same disk.
@@ -317,7 +317,10 @@ mod tests {
 
         // Allocated: what was skipped, and the volumes that said so.
         map.mode = Mode::Allocated;
-        map.plan = Some(Vec::new());
+        map.plan = Some(Plan {
+            volumes: Vec::new(),
+            checks: Vec::new(),
+        });
         map.skip(&[(9, 10)]);
         let m = Manifest::build(&map, &image, UNIX_EPOCH).unwrap();
         m.save(&path).unwrap();
@@ -329,6 +332,9 @@ mod tests {
             json["skipped"],
             serde_json::json!([{"start": 9, "end": 10}])
         );
-        assert_eq!(json["plan"], serde_json::json!([]));
+        assert_eq!(
+            json["plan"],
+            serde_json::json!({"volumes": [], "checks": []})
+        );
     }
 }
