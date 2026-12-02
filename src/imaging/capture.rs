@@ -764,6 +764,8 @@ struct Capture<'o> {
     queue: Vec<u32>,
     /// Units read from the disk in this run, which the planner may take
     /// from the image; units captured in an earlier run it reads again.
+    /// Kept only while an allocated image is still to be planned, and
+    /// emptied once it is.
     fresh: HashSet<u32>,
     #[cfg(test)]
     responses: usize,
@@ -1140,6 +1142,8 @@ impl<'o> Capture<'o> {
             volumes: plan.volumes.clone(),
             checks,
         });
+        // Planned: what was read in this run no longer matters.
+        self.fresh = HashSet::new();
         self.dirty = true;
         self.flush()?;
         events(&Event::Planned {
@@ -1268,6 +1272,12 @@ impl<'o> Capture<'o> {
             }
         }
         Ok(None)
+    }
+
+    /// An allocated image still to be planned: the units read are noted in
+    /// `fresh` until it is.
+    fn planning(&self) -> bool {
+        self.map.mode == Mode::Allocated && self.map.plan.is_none()
     }
 
     /// What is known of a unit, counting those read but not yet synced.
@@ -1498,7 +1508,13 @@ impl<'o> Capture<'o> {
         self.progressed = true;
         for (i, result) in units.iter().enumerate() {
             let unit = first + i as u32;
-            self.fresh.insert(unit);
+            if self.planning() {
+                self.fresh.insert(unit);
+            }
+            #[cfg(test)]
+            if !self.planning() {
+                UNTRACKED_PEAK.with(|p| p.set(p.get().max(self.fresh.len())));
+            }
             let before = self.map.get(unit);
             let attempts = before.attempts + 1;
             match result {
@@ -1589,6 +1605,13 @@ impl<'o> Capture<'o> {
             unit_size: self.map.source.unit_size,
         })
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The most units held in `Capture::fresh` when a unit was read with
+    /// no plan to make: always none.
+    static UNTRACKED_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether a captured unit's data can be relied on to plan: read without
@@ -3352,6 +3375,29 @@ mod tests {
                 assert!(matches!(result, Err(Error::PlanChanged(_))), "{result:?}");
             }
         }
+    }
+
+    #[test]
+    fn units_are_noted_as_read_only_while_planning() {
+        let peak = || UNTRACKED_PEAK.with(|p| p.replace(0));
+        let tmp = tempfile::tempdir().unwrap();
+        // A raw image notes nothing.
+        let disk = Arc::new(MemoryDisk::new(500, 512, None));
+        peak();
+        let (result, _) = run(&disk, &tmp.path().join("raw.img"), &options(), &mut never);
+        assert!(result.unwrap().complete);
+        assert_eq!(peak(), 0);
+        // An allocated one notes the units read until it is planned, then
+        // forgets them: none are held while its data is read.
+        let disk = floppy(&[2, 3]);
+        let image = tmp.path().join("floppy.img");
+        let (result, _) = run(&disk, &image, &allocated(), &mut never);
+        assert!(result.unwrap().complete);
+        assert_eq!(peak(), 0);
+        // Nor when it resumes, planned.
+        let (result, _) = run(&disk, &image, &options(), &mut never);
+        assert!(result.unwrap().complete);
+        assert_eq!(peak(), 0);
     }
 
     #[test]
