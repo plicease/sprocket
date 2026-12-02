@@ -5,6 +5,7 @@
 //! stopped; and the names that `sprocket image --ask` gives new images.
 
 pub mod capture;
+pub mod fat;
 pub mod manifest;
 pub mod map;
 pub mod naming;
