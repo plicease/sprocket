@@ -5,6 +5,7 @@
 //! directly, so the same code runs over a physical port, a TCP link to an
 //! emulator's virtual null-modem, or an in-memory pipe in tests.
 
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -124,10 +125,15 @@ impl Transport for TcpTransport {
     }
 }
 
-/// One end of an in-memory byte pipe, for deterministic tests.
+/// One end of an in-memory byte pipe, for deterministic tests. Each
+/// `write_all` arrives whole: once its first byte can be read, so can the
+/// rest, as if typed ahead. (Sent a byte at a time, a reader could act on
+/// the start of a write before its sender had sent the end.)
 pub struct MemoryTransport {
-    tx: Sender<u8>,
-    rx: Receiver<u8>,
+    tx: Sender<Vec<u8>>,
+    rx: Receiver<Vec<u8>>,
+    /// The rest of the writes received, not yet read.
+    pending: VecDeque<u8>,
 }
 
 /// Create two connected in-memory transports.
@@ -135,15 +141,29 @@ pub fn memory_pair() -> (MemoryTransport, MemoryTransport) {
     let (a_tx, b_rx) = mpsc::channel();
     let (b_tx, a_rx) = mpsc::channel();
     (
-        MemoryTransport { tx: a_tx, rx: a_rx },
-        MemoryTransport { tx: b_tx, rx: b_rx },
+        MemoryTransport {
+            tx: a_tx,
+            rx: a_rx,
+            pending: VecDeque::new(),
+        },
+        MemoryTransport {
+            tx: b_tx,
+            rx: b_rx,
+            pending: VecDeque::new(),
+        },
     )
 }
 
 impl Transport for MemoryTransport {
     fn read_byte(&mut self, timeout: Duration) -> io::Result<Option<u8>> {
+        if let Some(byte) = self.pending.pop_front() {
+            return Ok(Some(byte));
+        }
         match self.rx.recv_timeout(timeout) {
-            Ok(byte) => Ok(Some(byte)),
+            Ok(bytes) => {
+                self.pending.extend(bytes);
+                Ok(self.pending.pop_front())
+            }
             Err(RecvTimeoutError::Timeout) => Ok(None),
             Err(RecvTimeoutError::Disconnected) => Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -153,12 +173,12 @@ impl Transport for MemoryTransport {
     }
 
     fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
-        for &byte in buf {
-            self.tx
-                .send(byte)
-                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "peer disconnected"))?;
+        if buf.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        self.tx
+            .send(buf.to_vec())
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "peer disconnected"))
     }
 }
 
@@ -220,6 +240,23 @@ mod tests {
         assert_eq!(b.read_byte(t).unwrap(), Some(b'h'));
         assert_eq!(b.read_byte(t).unwrap(), Some(b'i'));
         assert_eq!(b.read_byte(Duration::from_millis(10)).unwrap(), None);
+    }
+
+    #[test]
+    fn a_memory_write_arrives_whole() {
+        let (mut a, mut b) = memory_pair();
+        a.write_all(b"ls\r\x03").unwrap();
+        a.write_all(b"").unwrap();
+        a.write_all(b"!").unwrap();
+        // Once its first byte is read, the rest is there without waiting.
+        assert_eq!(b.read_byte(Duration::from_secs(1)).unwrap(), Some(b'l'));
+        for &byte in b"s\r\x03!" {
+            assert_eq!(b.read_byte(Duration::ZERO).unwrap(), Some(byte));
+        }
+        assert_eq!(b.read_byte(Duration::ZERO).unwrap(), None);
+        drop(a);
+        let err = b.read_byte(Duration::ZERO).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]
