@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use super::fat::Volume;
 use crate::native::tree::Crc32;
 
 /// Format version written in the map.
@@ -220,12 +221,42 @@ pub struct Print {
     pub sha256: String,
 }
 
-/// How units are chosen. Only `raw` exists; allocated-only imaging
-/// (issue #13) would skip units deliberately.
+/// How an allocated image's free clusters were found.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Plan {
+    pub volumes: Vec<Volume>,
+    /// The partition tables, boot sectors and FATs the plan relied on, by
+    /// hash: read again from the disk, and compared, before an allocated
+    /// image is resumed.
+    pub checks: Vec<Check>,
+}
+
+/// Units `start..end`, read cleanly, whose bytes hash to `sha256`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Check {
+    pub start: u32,
+    pub end: u32,
+    pub sha256: String,
+}
+
+/// How units are chosen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
+    /// Every unit.
     Raw,
+    /// All but the free clusters of the disk's FAT volumes, which are
+    /// skipped ([`super::fat`]).
+    Allocated,
+}
+
+impl Mode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::Raw => "raw",
+            Mode::Allocated => "allocated",
+        }
+    }
 }
 
 /// Counts of units by what is known about them.
@@ -257,6 +288,10 @@ pub struct Map {
     /// How the image was named, when `sprocket image --ask` named it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub naming: Option<Naming>,
+    /// In allocated mode, once the disk's FATs have been read: the volumes
+    /// found, whose free clusters are skipped, and what was relied on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<Plan>,
     ranges: Vec<Range>,
 }
 
@@ -291,6 +326,7 @@ impl Map {
             fingerprint: Vec::new(),
             confirmations: Vec::new(),
             naming: None,
+            plan: None,
             ranges: if units == 0 {
                 Vec::new()
             } else {
@@ -367,6 +403,66 @@ impl Map {
         let mut entry = self.get(unit);
         change(&mut entry);
         self.set(unit, unit + 1, entry);
+    }
+
+    /// Mark the units of `skip` (ranges `start..end`, in order) that are
+    /// missing as skipped. Units already read keep what was read.
+    pub fn skip(&mut self, skip: &[(u32, u32)]) {
+        let skipped = Entry {
+            state: State::Skipped,
+            ..Entry::MISSING
+        };
+        let mut out: Vec<Range> = Vec::with_capacity(self.ranges.len() + 2 * skip.len());
+        let mut push = |r: Range| match out.last_mut() {
+            Some(last) if last.end == r.start && last.entry == r.entry => last.end = r.end,
+            _ => out.push(r),
+        };
+        let mut next = 0;
+        for r in &self.ranges {
+            if r.entry != Entry::MISSING {
+                push(*r);
+                continue;
+            }
+            let mut at = r.start;
+            while next < skip.len() && skip[next].1 <= at {
+                next += 1;
+            }
+            let mut i = next;
+            while at < r.end {
+                match skip.get(i) {
+                    Some(&(start, end)) if start < r.end => {
+                        if start > at {
+                            push(Range {
+                                start: at,
+                                end: start,
+                                ..*r
+                            });
+                        }
+                        let end = end.min(r.end);
+                        push(Range {
+                            start: start.max(at),
+                            end,
+                            entry: skipped,
+                        });
+                        at = end;
+                        i += 1;
+                    }
+                    _ => {
+                        push(Range { start: at, ..*r });
+                        at = r.end;
+                    }
+                }
+            }
+        }
+        self.ranges = out;
+    }
+
+    /// Mark every skipped unit missing again, to be read.
+    pub fn unskip(&mut self) {
+        let skipped: Vec<(u32, u32)> = self.with_state(State::Skipped).collect();
+        for (start, end) in skipped {
+            self.set(start, end, Entry::MISSING);
+        }
     }
 
     /// Ranges of units in `state`, as `start..end`.
@@ -545,6 +641,72 @@ mod tests {
             attempts: 1,
             ..Entry::MISSING
         }
+    }
+
+    #[test]
+    fn skipping_marks_only_missing_units() {
+        let mut map = Map::new(source(100), Mode::Allocated);
+        map.set(5, 15, captured());
+        map.update(40, |e| e.state = State::Failed);
+        map.skip(&[(0, 2), (10, 20), (30, 50), (60, 61), (99, 100)]);
+        let skipped: Vec<_> = map.with_state(State::Skipped).collect();
+        assert_eq!(
+            skipped,
+            [(0, 2), (15, 20), (30, 40), (41, 50), (60, 61), (99, 100)]
+        );
+        assert_eq!(
+            map.with_state(State::Captured).collect::<Vec<_>>(),
+            [(5, 15)]
+        );
+        assert_eq!(
+            map.with_state(State::Failed).collect::<Vec<_>>(),
+            [(40, 41)]
+        );
+        assert!(map.validate().is_ok());
+        let c = map.counts();
+        assert_eq!(
+            (c.skipped, c.missing),
+            (2 + 5 + 19 + 1 + 1, 100 - 28 - 10 - 1)
+        );
+
+        // Skipping again changes nothing; unskipping makes them missing.
+        let before = map.clone();
+        map.skip(&[(0, 100)]);
+        assert_eq!(map.counts().missing, 0);
+        let mut map = before;
+        map.unskip();
+        assert_eq!(map.counts().skipped, 0);
+        assert_eq!(map.with_state(State::Missing).count(), 3);
+    }
+
+    #[test]
+    fn the_plan_is_saved_with_the_map() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("a.img.map");
+        let mut map = Map::new(source(100), Mode::Allocated);
+        map.plan = Some(Plan {
+            volumes: vec![Volume {
+                location: "disk".to_string(),
+                start: 0,
+                units: 100,
+                fat: super::super::fat::Fat::Fat12,
+                cluster_units: 1,
+                clusters: 80,
+                free_clusters: 70,
+            }],
+            checks: vec![Check {
+                start: 0,
+                end: 7,
+                sha256: "ab".repeat(32),
+            }],
+        });
+        map.skip(&[(30, 100)]);
+        map.save(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains(r#""mode":"allocated""#), "{text}");
+        assert!(text.contains(r#""fat":"fat12""#), "{text}");
+        assert!(text.contains(r#""checks":[{"start":0,"end":7,"#), "{text}");
+        assert_eq!(Map::load(&path).unwrap(), map);
     }
 
     #[test]

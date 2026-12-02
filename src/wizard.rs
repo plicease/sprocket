@@ -358,6 +358,7 @@ pub struct Settings {
     pub device_given: bool,
     /// The operator's geometry (`--geometry` or `--format`).
     pub geometry: Option<Geometry>,
+    pub mode: Option<crate::ImageMode>,
     pub baud: u32,
 }
 
@@ -367,6 +368,7 @@ impl Settings {
             device: args.device,
             device_given: args.given.device,
             geometry: args.geometry.or(args.format),
+            mode: args.mode,
             baud: args.baud,
         }
     }
@@ -452,7 +454,7 @@ pub fn plan(
             ))?;
             continue;
         }
-        let start = crate::start_question(d, geometry, settings.baud, &path);
+        let start = crate::start_question(d, geometry, settings.mode, settings.baud, &path);
         return Ok(match p.yes(&upper_first(&start))? {
             Some(true) => Some(Plan {
                 device: d.device,
@@ -673,6 +675,7 @@ mod tests {
             device: None,
             device_given: false,
             geometry: None,
+            mode: None,
             baud: 38400,
         }
     }

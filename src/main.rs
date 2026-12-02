@@ -231,7 +231,7 @@ struct ImageArgs {
     /// port, baud rate, retries per unit and recovery passes are asked
     /// for, starting from the options' values; options given on the command line are used
     /// without asking. The image's device, geometry and name are its own
-    #[arg(long, conflicts_with_all = ["ask", "list", "output", "device", "geometry", "format", "yes"])]
+    #[arg(long, conflicts_with_all = ["ask", "list", "output", "device", "geometry", "format", "mode", "yes"])]
     resume: bool,
 
     /// Device number to image, from --list
@@ -262,6 +262,15 @@ struct ImageArgs {
     #[arg(long, value_name = "FORMAT", value_parser = parse_format, conflicts_with = "geometry")]
     format: Option<native::storage::Geometry>,
 
+    /// Which units to read. raw reads every unit. allocated reads the
+    /// partition table and FATs first, then all but the free clusters of
+    /// the disk's FAT volumes, which the image holds as zeros (sparse): it
+    /// keeps no deleted files or old contents of free space, and refuses a
+    /// disk with anything but FAT on it. A resumed image keeps its own
+    /// mode unless this is given; a new one is raw
+    #[arg(long, value_enum, value_name = "MODE")]
+    mode: Option<ImageMode>,
+
     /// Once every unit has been read, reread failed, suspect and
     /// conflicting units in up to N passes
     #[arg(long, default_value_t = 0, value_name = "N")]
@@ -290,6 +299,22 @@ struct Given {
     device: bool,
     recover: bool,
     retries: bool,
+}
+
+/// Which units `image` reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum ImageMode {
+    Raw,
+    Allocated,
+}
+
+impl From<ImageMode> for map::Mode {
+    fn from(mode: ImageMode) -> Self {
+        match mode {
+            ImageMode::Raw => map::Mode::Raw,
+            ImageMode::Allocated => map::Mode::Allocated,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -714,6 +739,7 @@ fn capture_settings(args: &ImageArgs) -> capture::Options {
         retries: args.retries,
         max_units: args.max_units,
         recover: args.recover,
+        mode: args.mode.map(Into::into),
         ..capture::Options::default()
     }
 }
@@ -729,6 +755,7 @@ fn probed(d: &native::storage::Descriptor) -> bool {
 fn start_question(
     d: &native::storage::Descriptor,
     chosen: Option<native::storage::Geometry>,
+    mode: Option<ImageMode>,
     baud: u32,
     into: &std::path::Path,
 ) -> String {
@@ -749,8 +776,13 @@ fn start_question(
             }
         )
     });
+    let (what, full) = match mode {
+        Some(ImageMode::Allocated) => ("the allocated clusters of ", " if every cluster is in use"),
+        _ => ("", ""),
+    };
     format!(
-        "image device {} ({}, {}){by} into {} (at least {} on the wire at {baud} baud)?",
+        "image {what}device {} ({}, {}){by} into {} (at least {} on the wire at {baud} \
+         baud{full})?",
         d.device,
         d.label,
         size(bytes),
@@ -782,7 +814,7 @@ fn confirm_start(
     }
     let mut chosen = given;
     loop {
-        let prompt = start_question(d, chosen, args.baud, into);
+        let prompt = start_question(d, chosen, args.mode, args.baud, into);
         if args.yes {
             return Ok(chosen);
         }
@@ -929,6 +961,21 @@ fn run_capture(
                 line(&format!("unit {unit} could not be read (code {code:#06x})"))
             }
             capture::Event::LinkLost(why) => line(&format!("{why}; restarting the link")),
+            capture::Event::CheckingPlan { units } => line(&format!(
+                "allocated mode: reading the {units} units of partition tables, boot sectors \
+                 and FATs again, to check they are unchanged"
+            )),
+            capture::Event::Planning => {
+                line("allocated mode: reading the partition table and FATs to find free clusters")
+            }
+            capture::Event::Planned { volumes, skipped } => {
+                for v in volumes {
+                    line(&format!("found {}", v.describe()));
+                }
+                line(&format!(
+                    "skipping {skipped} units of free clusters; they will read as zeros"
+                ));
+            }
             capture::Event::Recovering { pass, units } => line(&format!(
                 "recovery pass {pass}: rereading {units} failed, suspect or conflicting units"
             )),
@@ -981,6 +1028,12 @@ fn run_capture(
             summary.paths.reads.display()
         );
     }
+    if summary.mode == map::Mode::Allocated {
+        let stored = fs::metadata(&summary.paths.image)
+            .ok()
+            .and_then(|m| stored_bytes(&m));
+        println!("{}", savings(&c, summary.unit_size, stored));
+    }
     println!(
         "wrote {}, {} and {}",
         summary.paths.image.display(),
@@ -988,6 +1041,38 @@ fn run_capture(
         summary.paths.manifest.display()
     );
     Ok(())
+}
+
+/// What allocated mode saved: the units skipped, of all, and the space the
+/// image takes on the host's disk, if known (`stored`, in bytes).
+fn savings(c: &map::Counts, unit_size: u16, stored: Option<u64>) -> String {
+    let units = c.captured + c.missing + c.failed + c.skipped;
+    let unit = u64::from(unit_size);
+    let mut text = format!(
+        "allocated mode: {} of {units} units were free clusters, not read ({}, {}% of {})",
+        c.skipped,
+        size(c.skipped * unit),
+        (c.skipped * 100).checked_div(units).unwrap_or(0),
+        size(units * unit)
+    );
+    if let Some(stored) = stored {
+        text.push_str(&format!("; the image takes {} on disk", size(stored)));
+    }
+    text
+}
+
+/// The space a file takes on its filesystem, where the platform says.
+fn stored_bytes(meta: &fs::Metadata) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(meta.blocks() * 512)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
 }
 
 /// What a server said in a session of its own: its disks, itself, and the
@@ -1441,6 +1526,24 @@ mod tests {
         let (mut progress, _) = progress_line();
         progress.finish(Some(&counts(10, 0, 0)));
         assert_eq!(shown(&progress), "");
+    }
+
+    #[test]
+    fn allocated_mode_reports_what_it_saved() {
+        let c = map::Counts {
+            captured: 1000,
+            skipped: 3000,
+            ..Default::default()
+        };
+        assert_eq!(
+            savings(&c, 512, Some(600 * 1024)),
+            "allocated mode: 3000 of 4000 units were free clusters, not read (1.5 MB, 75% of \
+             2.0 MB); the image takes 600.0 KB on disk"
+        );
+        assert_eq!(
+            savings(&map::Counts::default(), 512, None),
+            "allocated mode: 0 of 0 units were free clusters, not read (0.0 KB, 0% of 0.0 KB)"
+        );
     }
 
     #[test]

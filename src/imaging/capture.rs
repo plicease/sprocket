@@ -17,12 +17,14 @@
 //! (`NAME.img.reads`). A captured unit whose reread fails keeps its data,
 //! and the failure is recorded beside it, making it suspect.
 
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
+use super::fat::{self, Volume};
 use super::manifest::{self, Manifest};
 use super::map::{self, Counts, Entry, LoadError, Map, Mode, Print, Source, State};
 use super::reads::{self, Log};
@@ -47,6 +49,11 @@ pub struct Options {
     /// Recovery passes over failed, suspect and conflicting units, once
     /// every unit has been read.
     pub recover: u32,
+    /// Which units to read: `None` for a new image's default (raw) or a
+    /// resumed image's own mode. A resumed image given another mode
+    /// changes to it: to raw, its skipped units are read; to allocated,
+    /// its FATs are read and the free clusters not yet read are skipped.
+    pub mode: Option<Mode>,
     /// Image by this CHS geometry instead of the device's, which for a
     /// floppy is probed and can be wrong. It must fit within the drive's
     /// geometry. A resumed image keeps the geometry it was started with.
@@ -85,6 +92,7 @@ impl Default for Options {
             retries: 3,
             max_units: 0,
             recover: 0,
+            mode: None,
             geometry: None,
             naming: None,
             new_only: false,
@@ -223,6 +231,16 @@ pub enum Event {
     },
     /// A response was handled.
     Progress { counts: Counts },
+    /// Allocated mode: reading the partition table and FATs, to find the
+    /// free clusters.
+    Planning,
+    /// Allocated mode: the FAT volumes found, and the units of their free
+    /// clusters not to be read.
+    Planned { volumes: Vec<Volume>, skipped: u64 },
+    /// Allocated mode, resuming: reading again the units of the partition
+    /// tables, boot sectors and FATs that the plan relied on, to check
+    /// they are unchanged.
+    CheckingPlan { units: u64 },
     /// A unit could not be read.
     UnitFailed { unit: u32, code: u16 },
     /// A recovery pass is starting over this many units.
@@ -272,6 +290,15 @@ pub enum Error {
     BadGeometry(String),
     /// The device's units differ from the map's, so the map cannot apply.
     SourceChanged(String),
+    /// Allocated mode cannot be used with this disk: why.
+    NotAllocatable(String),
+    /// The partition tables, boot sectors or FATs an allocated image's
+    /// plan relied on have changed, or cannot be checked: why.
+    PlanChanged(String),
+    /// What an allocated image's plan relied on no longer holds in the
+    /// map or image, so the plan was dropped and its skipped units made
+    /// missing again: why.
+    PlanDropped(String),
     /// The operator declined to continue.
     Declined(Question),
     /// The link stayed down after every restart.
@@ -327,6 +354,23 @@ impl fmt::Display for Error {
                 f,
                 "the device does not match the progress map ({why}); image it to a new file"
             ),
+            Error::NotAllocatable(why) => write!(
+                f,
+                "cannot image in allocated mode: {why}. Nothing was skipped; what was read is \
+                 kept. Image it in raw mode (--mode raw, which resumes this image), which reads \
+                 every unit"
+            ),
+            Error::PlanChanged(why) => write!(
+                f,
+                "{why}. The free clusters found before may no longer be free, so this image \
+                 is left as it was; image the disk to a new file"
+            ),
+            Error::PlanDropped(why) => write!(
+                f,
+                "{why}. The free clusters it found are no longer trusted: the plan is dropped, \
+                 and the units it skipped are to be read. Run again to find the free clusters \
+                 afresh, or with --mode raw to read every unit"
+            ),
             Error::Declined(q) => write!(f, "stopped: {q}"),
             Error::LinkLost(why) => write!(f, "the link was lost ({why}); run again to resume"),
             #[cfg(test)]
@@ -355,6 +399,8 @@ pub struct Summary {
     pub paths: Paths,
     pub counts: Counts,
     pub complete: bool,
+    pub mode: Mode,
+    pub unit_size: u16,
 }
 
 /// Capture device `options.device` from the server on `transport` into
@@ -716,6 +762,11 @@ struct Capture<'o> {
     passes: u32,
     /// Units the current recovery pass has still to reread, last first.
     queue: Vec<u32>,
+    /// Units read from the disk in this run, which the planner may take
+    /// from the image; units captured in an earlier run it reads again.
+    /// Kept only while an allocated image is still to be planned, and
+    /// emptied once it is.
+    fresh: HashSet<u32>,
     #[cfg(test)]
     responses: usize,
 }
@@ -793,6 +844,13 @@ impl<'o> Capture<'o> {
                 }
                 let image = open.open(&paths.image)?;
                 map.trim_to(image.metadata()?.len());
+                if let Some(mode) = options.mode.filter(|&m| m != map.mode) {
+                    map.mode = mode;
+                    map.plan = None;
+                    if mode == Mode::Raw {
+                        map.unskip();
+                    }
+                }
                 (map, image, true)
             }
             None => {
@@ -801,7 +859,7 @@ impl<'o> Capture<'o> {
                     .write(true)
                     .create_new(true)
                     .open(&paths.image)?;
-                let mut map = Map::new(source.clone(), Mode::Raw);
+                let mut map = Map::new(source.clone(), options.mode.unwrap_or(Mode::Raw));
                 map.started = manifest::seconds(SystemTime::now());
                 map.naming = options.naming.clone();
                 (map, image, false)
@@ -822,6 +880,7 @@ impl<'o> Capture<'o> {
             log: Log::open(&paths.reads)?,
             passes: 0,
             queue: Vec::new(),
+            fresh: HashSet::new(),
             #[cfg(test)]
             responses: 0,
         };
@@ -831,6 +890,7 @@ impl<'o> Capture<'o> {
             }
             capture.check_geometry(&source, confirm)?;
             capture.check_fingerprint(session, confirm)?;
+            capture.check_plan(session, events)?;
         } else {
             capture.take_fingerprint(session, events)?;
         }
@@ -990,6 +1050,12 @@ impl<'o> Capture<'o> {
         session: &mut Session,
         events: &mut dyn FnMut(&Event),
     ) -> Result<Option<String>, Error> {
+        if self.map.mode == Mode::Allocated
+            && self.map.plan.is_none()
+            && let Some(why) = self.plan(session, events)?
+        {
+            return Ok(Some(why));
+        }
         let missing: Vec<(u32, u32)> = self.map.with_state(State::Missing).collect();
         for (start, end) in missing {
             let mut unit = start;
@@ -1021,6 +1087,203 @@ impl<'o> Capture<'o> {
             }
         }
         self.recover(session, events)
+    }
+
+    /// Allocated mode: read the partition table and FATs, capturing them
+    /// as they are read, and skip the free clusters not yet read. Returns
+    /// why the link was lost, if it was; what was read is kept, and the
+    /// plan is made again from it.
+    fn plan(
+        &mut self,
+        session: &mut Session,
+        events: &mut dyn FnMut(&Event),
+    ) -> Result<Option<String>, Error> {
+        let partitioned = match self.device.kind {
+            DiskKind::Fixed => true,
+            DiskKind::Removable => false,
+            _ => {
+                self.finish()?;
+                return Err(Error::NotAllocatable(
+                    "the disk is neither fixed nor removable, so whether unit 0 holds a \
+                     partition table or a boot sector is not known"
+                        .to_string(),
+                ));
+            }
+        };
+        events(&Event::Planning);
+        let disk = fat::Disk {
+            units: self.map.units(),
+            unit_size: self.device.unit_size,
+            partitioned,
+        };
+        let mut planner = Planner {
+            capture: self,
+            session,
+            events,
+            relied: BTreeSet::new(),
+        };
+        let planned = fat::plan(&mut planner, disk);
+        let relied = std::mem::take(&mut planner.relied);
+        let plan = match planned {
+            Ok(plan) => plan,
+            Err(fat::Error::Read(Stop::Lost(why))) => return Ok(Some(why)),
+            Err(fat::Error::Read(Stop::Failed(e))) => return Err(e),
+            Err(fat::Error::Refused(why)) => {
+                self.finish()?;
+                return Err(Error::NotAllocatable(why));
+            }
+        };
+        // The map must hold every unit read before it is told what to skip.
+        self.flush()?;
+        let checks = self.checks(&relied)?;
+        let before = self.map.counts().skipped;
+        self.map.skip(&plan.skip);
+        self.map.plan = Some(map::Plan {
+            volumes: plan.volumes.clone(),
+            checks,
+        });
+        // Planned: what was read in this run no longer matters.
+        self.fresh = HashSet::new();
+        self.dirty = true;
+        self.flush()?;
+        events(&Event::Planned {
+            volumes: plan.volumes,
+            skipped: self.map.counts().skipped - before,
+        });
+        Ok(None)
+    }
+
+    /// The hashes of the runs of consecutive units the plan relied on,
+    /// as the image holds them (the same bytes the planner was given).
+    fn checks(&mut self, relied: &BTreeSet<u32>) -> Result<Vec<map::Check>, Error> {
+        let mut checks: Vec<map::Check> = Vec::new();
+        let mut run: Option<(u32, u32, Vec<u8>)> = None;
+        for &unit in relied {
+            let data = self.read_unit(unit)?;
+            match run.as_mut() {
+                Some((_, end, bytes)) if *end == unit => {
+                    bytes.extend(data);
+                    *end += 1;
+                }
+                _ => {
+                    if let Some((start, end, bytes)) = run.take() {
+                        checks.push(map::Check {
+                            start,
+                            end,
+                            sha256: manifest::sha256(&bytes),
+                        });
+                    }
+                    run = Some((unit, unit + 1, data));
+                }
+            }
+        }
+        if let Some((start, end, bytes)) = run {
+            checks.push(map::Check {
+                start,
+                end,
+                sha256: manifest::sha256(&bytes),
+            });
+        }
+        Ok(checks)
+    }
+
+    /// Resuming an allocated image already planned: read every unit its
+    /// plan relied on again, from the disk, and refuse to go on if any
+    /// differs or does not read cleanly. Nothing is written before.
+    fn check_plan(
+        &mut self,
+        session: &mut Session,
+        events: &mut dyn FnMut(&Event),
+    ) -> Result<(), Error> {
+        let Some(plan) = self
+            .map
+            .plan
+            .clone()
+            .filter(|_| self.map.mode == Mode::Allocated)
+        else {
+            return Ok(());
+        };
+        let units = plan.checks.iter().map(|c| u64::from(c.end - c.start)).sum();
+        events(&Event::CheckingPlan { units });
+        for check in &plan.checks {
+            let mut data = Vec::new();
+            let mut unit = check.start;
+            while unit < check.end {
+                let n = self.chunk(unit, check.end);
+                let read = self.read(session, unit, n)?;
+                for (i, u) in read.into_iter().enumerate() {
+                    match u {
+                        Unit::Read { data: d, code: 0 } => data.extend(d),
+                        _ => {
+                            return Err(Error::PlanChanged(format!(
+                                "unit {}, which the allocated image's plan relied on, could \
+                                 not be read cleanly to check that it is unchanged",
+                                unit + i as u32
+                            )));
+                        }
+                    }
+                }
+                unit += n;
+            }
+            if manifest::sha256(&data) != check.sha256 {
+                return Err(Error::PlanChanged(format!(
+                    "units {}..{} (partition tables, boot sectors or FATs) have changed since \
+                     the image's free clusters were found",
+                    check.start, check.end
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Why an allocated image's plan no longer holds, if it does not:
+    /// a unit it relied on is no longer captured cleanly in the map (a
+    /// reread found it suspect or conflicting), or the image no longer
+    /// holds the bytes it relied on. Recovery passes never reread such
+    /// units, so this guards against any path that would change them.
+    fn plan_broken(&mut self) -> Result<Option<String>, Error> {
+        let Some(plan) = self
+            .map
+            .plan
+            .clone()
+            .filter(|_| self.map.mode == Mode::Allocated)
+        else {
+            return Ok(None);
+        };
+        for check in &plan.checks {
+            let mut data = Vec::new();
+            for unit in check.start..check.end {
+                if !trusted(&self.map.get(unit)) {
+                    return Ok(Some(format!(
+                        "unit {unit}, which the allocated image's plan relied on, is no longer \
+                         known to have read cleanly"
+                    )));
+                }
+                data.extend(self.read_unit(unit)?);
+            }
+            if manifest::sha256(&data) != check.sha256 {
+                return Ok(Some(format!(
+                    "the image no longer holds what the allocated image's plan relied on at \
+                     units {}..{}",
+                    check.start, check.end
+                )));
+            }
+        }
+        Ok(None)
+    }
+
+    /// An allocated image still to be planned: the units read are noted in
+    /// `fresh` until it is.
+    fn planning(&self) -> bool {
+        self.map.mode == Mode::Allocated && self.map.plan.is_none()
+    }
+
+    /// What is known of a unit, counting those read but not yet synced.
+    fn entry(&self, unit: u32) -> Entry {
+        match self.pending.iter().rev().find(|(u, _)| *u == unit) {
+            Some(&(_, entry)) => entry,
+            None => self.map.get(unit),
+        }
     }
 
     /// Recovery passes, each rereading the units that need it one at a
@@ -1243,6 +1506,13 @@ impl<'o> Capture<'o> {
         self.progressed = true;
         for (i, result) in units.iter().enumerate() {
             let unit = first + i as u32;
+            if self.planning() {
+                self.fresh.insert(unit);
+            }
+            #[cfg(test)]
+            if !self.planning() {
+                UNTRACKED_PEAK.with(|p| p.set(p.get().max(self.fresh.len())));
+            }
             let before = self.map.get(unit);
             let attempts = before.attempts + 1;
             match result {
@@ -1310,16 +1580,192 @@ impl<'o> Capture<'o> {
         Ok(())
     }
 
-    /// Flush, write the manifest, and summarize.
+    /// Flush, write the manifest, and summarize. An allocated image whose
+    /// plan no longer holds has it dropped first, and is not summarized.
     fn finish(&mut self) -> Result<Summary, Error> {
         self.flush()?;
+        if let Some(why) = self.plan_broken()? {
+            self.map.unskip();
+            self.map.plan = None;
+            self.dirty = true;
+            self.flush()?;
+            Manifest::build(&self.map, &self.paths.image, SystemTime::now())?
+                .save(&self.paths.manifest)?;
+            return Err(Error::PlanDropped(why));
+        }
         Manifest::build(&self.map, &self.paths.image, SystemTime::now())?
             .save(&self.paths.manifest)?;
         Ok(Summary {
             paths: self.paths.clone(),
             counts: self.map.counts(),
             complete: self.map.complete(),
+            mode: self.map.mode,
+            unit_size: self.map.source.unit_size,
         })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The most units held in `Capture::fresh` when a unit was read with
+    /// no plan to make: always none.
+    static UNTRACKED_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether a captured unit's data can be relied on to plan: read without
+/// a warning, never reread differently, and no reread of it failed.
+fn trusted(entry: &Entry) -> bool {
+    entry.state == State::Captured
+        && entry.code == 0
+        && !entry.conflict
+        && entry.reread_failures == 0
+}
+
+/// Why the planner's reads stopped.
+enum Stop {
+    /// The link was lost: why.
+    Lost(String),
+    Failed(Error),
+}
+
+/// Reads for the planner: units already captured from the image, missing
+/// ones from the disk (capturing them), and failed ones as unreadable.
+struct Planner<'a, 'o, 's> {
+    capture: &'a mut Capture<'o>,
+    session: &'a mut Session<'s>,
+    events: &'a mut dyn FnMut(&Event),
+    /// The units given to the planner as bytes it may rely on: read
+    /// cleanly in this run, or captured cleanly before and read again the
+    /// same. What it asked for and got as unreadable is not among them.
+    relied: BTreeSet<u32>,
+}
+
+impl Planner<'_, '_, '_> {
+    /// Read again units `start..end`, captured cleanly in an earlier run,
+    /// and compare them with the image: the disk may have changed since.
+    /// A unit that does not read cleanly now is not relied on; one that
+    /// reads differently stops the plan.
+    fn reread(&mut self, start: u32, end: u32) -> Result<Vec<Option<Vec<u8>>>, Stop> {
+        let c = &mut *self.capture;
+        let n = c.chunk(start, end);
+        let read = match c.read(self.session, start, n) {
+            Ok(read) => read,
+            Err(e @ session::Error::Link(link::Error::NoResponse { .. }))
+            | Err(e @ session::Error::Link(link::Error::SessionLost)) => {
+                return Err(Stop::Lost(e.to_string()));
+            }
+            Err(e) => {
+                c.finish().map_err(Stop::Failed)?;
+                return Err(Stop::Failed(e.into()));
+            }
+        };
+        c.responded().map_err(Stop::Failed)?;
+        let mut out = Vec::with_capacity(read.len());
+        for (i, u) in read.into_iter().enumerate() {
+            let unit = start + i as u32;
+            match u {
+                Unit::Read { data, code: 0 } => {
+                    if data != c.read_unit(unit).map_err(|e| Stop::Failed(e.into()))? {
+                        c.finish().map_err(Stop::Failed)?;
+                        return Err(Stop::Failed(Error::PlanChanged(format!(
+                            "unit {unit} reads differently from when it was captured in an \
+                             earlier run: the disk has changed"
+                        ))));
+                    }
+                    c.fresh.insert(unit);
+                    out.push(Some(data));
+                }
+                _ => out.push(None),
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl fat::Reader for Planner<'_, '_, '_> {
+    type Error = Stop;
+
+    fn read(&mut self, start: u32, count: u32) -> Result<Vec<Option<Vec<u8>>>, Stop> {
+        let end = start.saturating_add(count);
+        let units = self.capture.map.units();
+        let mut out = Vec::with_capacity(count as usize);
+        let mut unit = start;
+        while unit < end {
+            let c = &mut *self.capture;
+            if unit >= units {
+                out.push(None);
+                unit += 1;
+                continue;
+            }
+            let entry = c.entry(unit);
+            match entry.state {
+                State::Captured if trusted(&entry) && c.fresh.contains(&unit) => {
+                    out.push(Some(c.read_unit(unit).map_err(|e| Stop::Failed(e.into()))?));
+                    unit += 1;
+                    continue;
+                }
+                State::Captured if trusted(&entry) => {
+                    let mut last = unit + 1;
+                    while last < end.min(units)
+                        && trusted(&c.entry(last))
+                        && !c.fresh.contains(&last)
+                    {
+                        last += 1;
+                    }
+                    let read = self.reread(unit, last)?;
+                    unit += read.len() as u32;
+                    out.extend(read);
+                    continue;
+                }
+                State::Missing => {}
+                // Failed, read with a warning, reread differently or with a
+                // failure, or skipped: nothing the plan can rely on.
+                _ => {
+                    out.push(None);
+                    unit += 1;
+                    continue;
+                }
+            }
+            let mut last = unit + 1;
+            while last < end.min(units) && c.entry(last).state == State::Missing {
+                last += 1;
+            }
+            let n = c.chunk(unit, last);
+            match c.read(self.session, unit, n) {
+                Ok(read) => {
+                    for (unit, code) in c.record(unit, &read).map_err(Stop::Failed)? {
+                        (self.events)(&Event::UnitFailed { unit, code });
+                    }
+                    // Data read with a warning (such as ECC-corrected) is
+                    // kept in the image as suspect, but not relied on.
+                    out.extend(read.into_iter().map(|u| match u {
+                        Unit::Read { data, code: 0 } => Some(data),
+                        Unit::Read { .. } | Unit::Failed { .. } => None,
+                    }));
+                    (self.events)(&Event::Progress { counts: c.counts() });
+                    c.responded().map_err(Stop::Failed)?;
+                }
+                Err(e @ session::Error::Link(link::Error::NoResponse { .. }))
+                | Err(e @ session::Error::Link(link::Error::SessionLost)) => {
+                    return Err(Stop::Lost(e.to_string()));
+                }
+                Err(e) => {
+                    c.finish().map_err(Stop::Failed)?;
+                    return Err(Stop::Failed(e.into()));
+                }
+            }
+            unit += n;
+            if c.last_sync.elapsed() >= c.options.sync_every {
+                c.flush().map_err(Stop::Failed)?;
+            }
+        }
+        self.relied.extend(
+            out.iter()
+                .enumerate()
+                .filter(|(_, u)| u.is_some())
+                .map(|(i, _)| start + i as u32),
+        );
+        Ok(out)
     }
 }
 
@@ -1336,6 +1782,7 @@ fn find_device(session: &mut Session, device: u8) -> Result<Descriptor, Error> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::fs;
     use std::sync::Arc;
     use std::thread::{self, JoinHandle};
@@ -2128,6 +2575,15 @@ mod tests {
         assert_eq!(disk.reads().len(), reads);
     }
 
+    impl Options {
+        fn with_mode(self, mode: Mode) -> Self {
+            Options {
+                mode: Some(mode),
+                ..self
+            }
+        }
+    }
+
     fn recovering(passes: u32) -> Options {
         Options {
             recover: passes,
@@ -2467,5 +2923,699 @@ mod tests {
         let (result, _) = run(&disk, &image, &options(), &mut never);
         assert!(result.unwrap().complete);
         assert_eq!(fs::read(&image).unwrap(), disk.image());
+    }
+
+    fn allocated() -> Options {
+        Options {
+            mode: Some(Mode::Allocated),
+            ..options()
+        }
+    }
+
+    /// A 1.44M floppy holding a FAT12 volume with clusters `used`.
+    fn floppy(used: &[u32]) -> Arc<MemoryDisk> {
+        let l = fat::build::Layout::floppy();
+        Arc::new(
+            MemoryDisk::new(2880, 512, None)
+                .removable()
+                .with_contents(fat::build::volume(&l, used, 0)),
+        )
+    }
+
+    /// What an allocated image of `disk` holds, given its map: the disk,
+    /// with zeros where units were skipped.
+    fn expected(disk: &MemoryDisk, map: &Map) -> Vec<u8> {
+        (0..disk.units)
+            .flat_map(|u| match map.get(u).state {
+                State::Skipped => vec![0; 512],
+                _ => disk.unit(u),
+            })
+            .collect()
+    }
+
+    /// Each unit read at most once, and none of those skipped.
+    fn read_once(disk: &MemoryDisk, map: &Map) {
+        let reads = sorted(disk.reads());
+        let mut once = reads.clone();
+        once.dedup();
+        assert_eq!(reads, once, "a unit was read twice");
+        for u in reads {
+            assert_ne!(map.get(u).state, State::Skipped, "unit {u} was read");
+        }
+    }
+
+    #[test]
+    fn an_allocated_floppy_skips_its_free_clusters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("floppy.img");
+        let used = [2, 3, 4, 9, 100, 101];
+        let disk = floppy(&used);
+        let (result, events) = run(&disk, &image, &allocated(), &mut never);
+        let summary = result.unwrap();
+        assert!(summary.complete);
+        assert_eq!(summary.mode, Mode::Allocated);
+        let map = Map::load(&summary.paths.map).unwrap();
+        let plan = map.plan.as_ref().unwrap();
+        assert_eq!(plan.volumes[0].fat, fat::Fat::Fat12);
+        assert!(!plan.checks.is_empty());
+        // The free clusters are skipped, but for those the fingerprint read.
+        let l = fat::build::Layout::floppy();
+        let free = u64::from(l.clusters()) - used.len() as u64;
+        let read_free = map
+            .fingerprint
+            .iter()
+            .filter(|p| p.unit >= l.data_start() && !used.contains(&(p.unit - l.data_start() + 2)))
+            .count() as u64;
+        assert_eq!(summary.counts.skipped, free - read_free);
+        assert_eq!(summary.counts.captured, 2880 - summary.counts.skipped);
+        assert_eq!(fs::read(&image).unwrap(), expected(&disk, &map));
+        read_once(&disk, &map);
+        assert!(events.contains(&Event::Planning));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Planned { skipped, .. } if *skipped == summary.counts.skipped
+        )));
+
+        let json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&summary.paths.manifest).unwrap()).unwrap();
+        assert_eq!(json["mode"], "allocated");
+        assert_eq!(json["status"], "complete");
+        assert_eq!(json["plan"]["volumes"][0]["fat"], "fat12");
+        assert_eq!(json["counts"]["skipped"], summary.counts.skipped);
+
+        // The skipped units are holes, where the filesystem allows.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = fs::metadata(&image).unwrap();
+            assert_eq!(meta.len(), 2880 * 512);
+            assert!(meta.blocks() * 512 < meta.len(), "{} blocks", meta.blocks());
+        }
+    }
+
+    #[test]
+    fn an_allocated_hard_disk_skips_the_free_clusters_of_each_partition() {
+        use fat::build::{self, Layout};
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("disk.img");
+        let a = Layout::fat16(20_000);
+        let b = Layout::fat16(18_000);
+        let units = 63 + 20_000 + 18_000 + 17;
+        let mut bytes = vec![0x5A; units as usize * 512];
+        build::put(
+            &mut bytes,
+            0,
+            &build::table(&[(0x06, 63, 20_000), (0x04, 20_063, 18_000)]),
+        );
+        build::put(&mut bytes, 63, &build::volume(&a, &[2, 500, 501], 63));
+        build::put(&mut bytes, 20_063, &build::volume(&b, &[7], 20_063));
+        let disk = Arc::new(MemoryDisk::new(units, 512, None).with_contents(bytes));
+        let (result, _) = run(&disk, &image, &allocated(), &mut never);
+        let summary = result.unwrap();
+        assert!(summary.complete);
+        let map = Map::load(&summary.paths.map).unwrap();
+        let found: Vec<_> = map
+            .plan
+            .as_ref()
+            .unwrap()
+            .volumes
+            .iter()
+            .map(|v| (v.location.as_str(), v.free_clusters))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("partition 1", a.clusters() - 3),
+                ("partition 2", b.clusters() - 1)
+            ]
+        );
+        assert_eq!(fs::read(&image).unwrap(), expected(&disk, &map));
+        read_once(&disk, &map);
+        // The gap before the first partition and the units after the last
+        // are read.
+        for unit in [1, 62, units - 1] {
+            assert_eq!(map.get(unit).state, State::Captured, "unit {unit}");
+        }
+    }
+
+    #[test]
+    fn a_disk_allocated_mode_cannot_trust_is_refused_and_can_be_imaged_raw() {
+        use fat::build;
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("disk.img");
+        let mut bytes = vec![0x5A; 300 * 512];
+        build::put(&mut bytes, 0, &build::table(&[(0x83, 63, 200)]));
+        let disk = Arc::new(MemoryDisk::new(300, 512, None).with_contents(bytes));
+        let (result, _) = run(&disk, &image, &allocated(), &mut never);
+        let Err(e @ Error::NotAllocatable(_)) = result else {
+            panic!("{result:?}")
+        };
+        assert!(e.to_string().contains("partition 1 has type 83h"), "{e}");
+        let map = Map::load(&Paths::new(&image).map).unwrap();
+        assert_eq!(map.counts().skipped, 0);
+        assert!(map.plan.is_none());
+
+        // In raw mode, the same image resumes and is read whole.
+        let raw = Options {
+            mode: Some(Mode::Raw),
+            ..options()
+        };
+        let (result, _) = run(&disk, &image, &raw, &mut never);
+        let summary = result.unwrap();
+        assert!(summary.complete && summary.mode == Mode::Raw);
+        assert_eq!(fs::read(&image).unwrap(), disk.image());
+    }
+
+    #[test]
+    fn an_allocated_image_interrupted_while_planning_resumes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("floppy.img");
+        let disk = floppy(&[2, 3]);
+        // The fingerprint (unit 0 among it) is read first, uncounted; then
+        // the FATs, seven units at a time, are the first responses.
+        for halt in [1, 2, 3] {
+            let _ = fs::remove_file(&image);
+            for p in Paths::new(&image).all() {
+                let _ = fs::remove_file(p);
+            }
+            disk.reads.lock().unwrap().clear();
+            let crashing = Options {
+                halt_after: Some(halt),
+                ..allocated()
+            };
+            let (result, _) = run(&disk, &image, &crashing, &mut never);
+            assert!(matches!(result, Err(Error::Halted)), "{result:?}");
+            let map = Map::load(&Paths::new(&image).map).unwrap();
+            assert!(map.plan.is_none() && map.mode == Mode::Allocated);
+
+            // Resumed without naming the mode: it is the map's.
+            let (result, _) = run(&disk, &image, &options(), &mut never);
+            let summary = result.unwrap();
+            assert!(
+                summary.complete && summary.counts.skipped > 2800,
+                "{summary:?}"
+            );
+            let map = Map::load(&summary.paths.map).unwrap();
+            assert_eq!(fs::read(&image).unwrap(), expected(&disk, &map));
+            // Read again: the fingerprint, to check the disk, and the boot
+            // sector and FATs (units 0..19) captured in the run that
+            // crashed, from the disk, as it may have changed since; no
+            // unit outside them.
+            let mut again = disk.reads();
+            for p in &map.fingerprint {
+                let at = again.iter().rposition(|&u| u == p.unit).unwrap();
+                again.remove(at);
+            }
+            let mut seen = HashSet::new();
+            let twice: Vec<u32> = again.into_iter().filter(|&u| !seen.insert(u)).collect();
+            assert!(!twice.is_empty(), "halted after {halt}");
+            assert!(
+                twice.iter().all(|&u| u < 19),
+                "halted after {halt}: {twice:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_link_lost_while_planning_is_restarted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("floppy.img");
+        let disk = floppy(&[2, 3]);
+        // Unit 12 is in the second FAT.
+        disk.fault(12, Fault::Slow(Duration::from_millis(1500)));
+        let mut opts = allocated();
+        opts.session.response_timeout = Some(Duration::from_millis(100));
+        opts.session.storage_timeout = Duration::from_millis(100);
+        let (result, events) = run(&disk, &image, &opts, &mut never);
+        let summary = result.unwrap();
+        assert!(summary.complete && summary.counts.skipped > 2800);
+        let lost = events.iter().position(|e| matches!(e, Event::LinkLost(_)));
+        let planned = events
+            .iter()
+            .position(|e| matches!(e, Event::Planned { .. }));
+        assert!(lost.unwrap() < planned.unwrap(), "{events:?}");
+        let map = Map::load(&summary.paths.map).unwrap();
+        assert_eq!(fs::read(&image).unwrap(), expected(&disk, &map));
+    }
+
+    /// An allocated image of `disk` interrupted after `halt` responses.
+    fn allocated_and_halted(disk: &Arc<MemoryDisk>, image: &Path, halt: usize) {
+        let crashing = Options {
+            halt_after: Some(halt),
+            ..allocated()
+        };
+        let (result, _) = run(disk, image, &crashing, &mut never);
+        assert!(matches!(result, Err(Error::Halted)), "{result:?}");
+    }
+
+    #[test]
+    fn a_planned_image_checks_its_metadata_again_on_resuming() {
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("floppy.img");
+        let disk = floppy(&[2, 3]);
+        // Planned (four responses for the FATs), then halted.
+        allocated_and_halted(&disk, &image, 6);
+        let map = Map::load(&Paths::new(&image).map).unwrap();
+        let plan = map.plan.clone().unwrap();
+        // The boot sector and both FATs, read cleanly.
+        let checked: u32 = plan.checks.iter().map(|c| c.end - c.start).sum();
+        assert_eq!(checked, 19);
+
+        disk.reads.lock().unwrap().clear();
+        let (result, events) = run(&disk, &image, &options(), &mut never);
+        assert!(result.unwrap().complete);
+        assert!(events.contains(&Event::CheckingPlan { units: 19 }));
+        let reads = sorted(disk.reads());
+        assert!((0..19).all(|u| reads.contains(&u)), "{reads:?}");
+    }
+
+    #[test]
+    fn a_planned_image_whose_metadata_changed_is_left_alone() {
+        // Unit 5 (unit 4 of FAT 1) is not a fingerprint unit: it changes,
+        // or cannot be read, between runs.
+        let faults = [
+            (
+                Fault::Data(1234),
+                "units 0..19 (partition tables, boot sectors or FATs) have changed",
+            ),
+            (
+                Fault::Fail {
+                    code: 0x10,
+                    times: u32::MAX,
+                },
+                "unit 5, which the allocated image's plan relied on, could not be read cleanly",
+            ),
+            (
+                Fault::Suspect(0x11),
+                "unit 5, which the allocated image's plan relied on",
+            ),
+        ];
+        for (fault, why) in faults {
+            let tmp = tempfile::tempdir().unwrap();
+            let image = tmp.path().join("floppy.img");
+            let disk = floppy(&[2, 3]);
+            allocated_and_halted(&disk, &image, 6);
+            let before = snapshot(&image);
+            disk.fault(5, fault);
+            let (result, _) = run(&disk, &image, &options(), &mut never);
+            let Err(e @ Error::PlanChanged(_)) = result else {
+                panic!("{result:?}")
+            };
+            assert!(e.to_string().contains(why), "{e}");
+            assert!(
+                e.to_string().contains("image the disk to a new file"),
+                "{e}"
+            );
+            assert_eq!(snapshot(&image), before, "{why}");
+        }
+    }
+
+    #[test]
+    fn metadata_from_an_earlier_run_is_read_again_before_it_is_relied_on() {
+        // Planning interrupted with the first FAT captured; or an image
+        // made raw, then allocated. Either way the disk's FAT changes in
+        // between, and the plan must not be made from the image's copy.
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("floppy.img");
+        let disk = floppy(&[2, 3]);
+        allocated_and_halted(&disk, &image, 2);
+        disk.fault(5, Fault::Data(1234));
+        let (result, _) = run(&disk, &image, &options(), &mut never);
+        let Err(e @ Error::PlanChanged(_)) = result else {
+            panic!("{result:?}")
+        };
+        assert!(e.to_string().contains("unit 5 reads differently"), "{e}");
+        let map = Map::load(&Paths::new(&image).map).unwrap();
+        assert!(map.plan.is_none() && map.counts().skipped == 0);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("floppy.img");
+        let disk = floppy(&[2, 3]);
+        let crashing = Options {
+            halt_after: Some(10),
+            ..options()
+        };
+        let (result, _) = run(&disk, &image, &crashing, &mut never);
+        assert!(matches!(result, Err(Error::Halted)), "{result:?}");
+        disk.fault(5, Fault::Data(1234));
+        let (result, _) = run(&disk, &image, &allocated(), &mut never);
+        assert!(matches!(result, Err(Error::PlanChanged(_))), "{result:?}");
+        let map = Map::load(&Paths::new(&image).map).unwrap();
+        assert!(map.plan.is_none() && map.counts().skipped == 0);
+    }
+
+    #[test]
+    fn recovering_fat_units_the_plan_did_not_rely_on_keeps_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("floppy.img");
+        let disk = floppy(&[]);
+        // Unit 4 (unit 3 of FAT 1) fails the four attempts of the first
+        // read, so its clusters are kept, then reads in recovery.
+        disk.fault(
+            4,
+            Fault::Fail {
+                code: 0x10,
+                times: 4,
+            },
+        );
+        let (result, _) = run(
+            &disk,
+            &image,
+            &recovering(1).with_mode(Mode::Allocated),
+            &mut never,
+        );
+        let summary = result.unwrap();
+        assert!(
+            summary.complete && summary.counts.failed == 0,
+            "{summary:?}"
+        );
+        let map = Map::load(&summary.paths.map).unwrap();
+        assert_eq!(map.get(4).state, State::Captured);
+        let checks = map.plan.clone().unwrap().checks;
+        assert!(checks.iter().all(|c| !(c.start..c.end).contains(&4)));
+        // Its clusters stay read: recovering it skips nothing more.
+        assert_eq!(kept_clusters(&map), fingerprinted_and(&map, 1024..=1365));
+
+        // A FAT unit suspect when planned, and conflicting on a later
+        // recovery pass: the plan did not rely on it either.
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("floppy.img");
+        let disk = floppy(&[]);
+        disk.fault(14, Fault::Suspect(0x11));
+        let (result, _) = run(&disk, &image, &allocated(), &mut never);
+        assert!(result.unwrap().complete);
+        disk.fault(14, Fault::Flaky);
+        let (result, events) = run(&disk, &image, &recovering(1), &mut never);
+        let summary = result.unwrap();
+        assert!(events.contains(&Event::Conflict { unit: 14 }), "{events:?}");
+        assert!(summary.complete && summary.mode == Mode::Allocated);
+        let map = Map::load(&summary.paths.map).unwrap();
+        assert!(map.get(14).conflict && map.plan.is_some());
+        assert_eq!(kept_clusters(&map), fingerprinted_and(&map, 1365..=1706));
+        // And it resumes with its plan checked.
+        let (result, events) = run(&disk, &image, &options(), &mut never);
+        assert!(result.unwrap().complete);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::CheckingPlan { .. }))
+        );
+    }
+
+    #[test]
+    fn a_plan_whose_metadata_is_no_longer_trusted_is_dropped() {
+        // As if a reread had made a unit the plan relied on conflicting,
+        // or changed the image's copy of it.
+        let tamper: [&dyn Fn(&Path); 2] = [
+            &|image| {
+                let path = Paths::new(image).map;
+                let mut map = Map::load(&path).unwrap();
+                map.update(5, |e| e.conflict = true);
+                map.save(&path).unwrap();
+            },
+            &|image| {
+                let mut bytes = fs::read(image).unwrap();
+                bytes[5 * 512] ^= 0xFF;
+                fs::write(image, bytes).unwrap();
+            },
+        ];
+        for (i, tamper) in tamper.iter().enumerate() {
+            let tmp = tempfile::tempdir().unwrap();
+            let image = tmp.path().join("floppy.img");
+            let disk = floppy(&[2, 3]);
+            allocated_and_halted(&disk, &image, 6);
+            tamper(&image);
+            let (result, _) = run(&disk, &image, &options(), &mut never);
+            let Err(e @ Error::PlanDropped(_)) = result else {
+                panic!("{i}: {result:?}")
+            };
+            assert!(
+                e.to_string()
+                    .contains("Run again to find the free clusters afresh"),
+                "{e}"
+            );
+            let map = Map::load(&Paths::new(&image).map).unwrap();
+            assert!(map.plan.is_none() && map.counts().skipped == 0, "{i}");
+            assert!(!map.complete());
+            let json: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(Paths::new(&image).manifest).unwrap())
+                    .unwrap();
+            assert_eq!(json["status"], "incomplete", "{i}");
+            assert!(json.get("plan").is_none(), "{i}");
+
+            // Run again, it plans afresh from the disk. With unit 5 now
+            // conflicting, its clusters are kept and the rest skipped; with
+            // the image's copy of unit 5 unlike the disk's, it refuses.
+            let (result, _) = run(&disk, &image, &options(), &mut never);
+            if i == 0 {
+                let summary = result.unwrap();
+                assert!(summary.complete && summary.counts.skipped > 2000);
+                let map = Map::load(&summary.paths.map).unwrap();
+                assert_eq!(fs::read(&image).unwrap(), expected(&disk, &map));
+                assert_eq!(
+                    kept_clusters(&map),
+                    fingerprinted_and(&map, (2..4).chain(1365..=1706))
+                );
+            } else {
+                assert!(matches!(result, Err(Error::PlanChanged(_))), "{result:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn units_are_noted_as_read_only_while_planning() {
+        let peak = || UNTRACKED_PEAK.with(|p| p.replace(0));
+        let tmp = tempfile::tempdir().unwrap();
+        // A raw image notes nothing.
+        let disk = Arc::new(MemoryDisk::new(500, 512, None));
+        peak();
+        let (result, _) = run(&disk, &tmp.path().join("raw.img"), &options(), &mut never);
+        assert!(result.unwrap().complete);
+        assert_eq!(peak(), 0);
+        // An allocated one notes the units read until it is planned, then
+        // forgets them: none are held while its data is read.
+        let disk = floppy(&[2, 3]);
+        let image = tmp.path().join("floppy.img");
+        let (result, _) = run(&disk, &image, &allocated(), &mut never);
+        assert!(result.unwrap().complete);
+        assert_eq!(peak(), 0);
+        // Nor when it resumes, planned.
+        let (result, _) = run(&disk, &image, &options(), &mut never);
+        assert!(result.unwrap().complete);
+        assert_eq!(peak(), 0);
+    }
+
+    #[test]
+    fn metadata_that_does_not_reread_cleanly_is_not_checked_later() {
+        // Unit 5 (unit 4 of FAT 1) was captured cleanly in an earlier run
+        // (planning interrupted, or a raw image), and fails when read
+        // again to plan: its clusters are kept, it is left out of the
+        // checks, and a later resume does not fail over it.
+        type Earlier<'a> = &'a dyn Fn(&Arc<MemoryDisk>, &Path);
+        let earlier: [Earlier; 2] = [
+            &|disk, image| allocated_and_halted(disk, image, 3),
+            &|disk, image| {
+                let crashing = Options {
+                    halt_after: Some(10),
+                    ..options()
+                };
+                let (result, _) = run(disk, image, &crashing, &mut never);
+                assert!(matches!(result, Err(Error::Halted)), "{result:?}");
+            },
+        ];
+        for (i, earlier) in earlier.iter().enumerate() {
+            let tmp = tempfile::tempdir().unwrap();
+            let image = tmp.path().join("floppy.img");
+            let disk = floppy(&[]);
+            earlier(&disk, &image);
+            let map = Map::load(&Paths::new(&image).map).unwrap();
+            assert!(trusted(&map.get(5)), "{i}");
+            disk.fault(
+                5,
+                Fault::Fail {
+                    code: 0x10,
+                    times: u32::MAX,
+                },
+            );
+            let (result, _) = run(&disk, &image, &allocated(), &mut never);
+            let summary = result.unwrap();
+            assert!(summary.complete, "{i}: {summary:?}");
+            let map = Map::load(&summary.paths.map).unwrap();
+            let checks = &map.plan.as_ref().unwrap().checks;
+            assert!(
+                checks.iter().all(|c| !(c.start..c.end).contains(&5)),
+                "{i}: {checks:?}"
+            );
+            // The rest of the boot sector and FATs are checked.
+            let checked: u32 = checks.iter().map(|c| c.end - c.start).sum();
+            assert_eq!(checked, 18, "{i}: {checks:?}");
+            let expected = fingerprinted_and(&map, 1365..=1706);
+            let read_before: Vec<u32> = kept_clusters(&map)
+                .into_iter()
+                .filter(|n| !expected.contains(n))
+                .collect();
+            // Besides those, only clusters a raw run read before are kept.
+            assert!(i == 1 || read_before.is_empty(), "{i}: {read_before:?}");
+
+            let (result, events) = run(&disk, &image, &options(), &mut never);
+            assert!(result.unwrap().complete, "{i}");
+            assert!(events.contains(&Event::CheckingPlan { units: 18 }), "{i}");
+        }
+    }
+
+    #[test]
+    fn the_mode_of_a_resumed_image_can_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("floppy.img");
+        let disk = floppy(&[2]);
+        let (result, _) = run(&disk, &image, &allocated(), &mut never);
+        assert!(result.unwrap().counts.skipped > 0);
+
+        // To raw: the skipped units are read.
+        let raw = Options {
+            mode: Some(Mode::Raw),
+            ..options()
+        };
+        let (result, _) = run(&disk, &image, &raw, &mut never);
+        let summary = result.unwrap();
+        assert_eq!((summary.counts.skipped, summary.counts.captured), (0, 2880));
+        assert_eq!(fs::read(&image).unwrap(), disk.image());
+        let map = Map::load(&summary.paths.map).unwrap();
+        assert!(map.plan.is_none() && map.mode == Mode::Raw);
+
+        // To allocated: nothing already read is skipped.
+        let (result, _) = run(&disk, &image, &allocated(), &mut never);
+        let summary = result.unwrap();
+        assert_eq!((summary.counts.skipped, summary.mode), (0, Mode::Allocated));
+        assert_eq!(fs::read(&image).unwrap(), disk.image());
+    }
+
+    /// The clusters of a 1.44M floppy that an image's map does not skip.
+    fn kept_clusters(map: &Map) -> Vec<u32> {
+        let l = fat::build::Layout::floppy();
+        (2..l.clusters() + 2)
+            .filter(|&n| map.get(l.cluster(n)).state != State::Skipped)
+            .collect()
+    }
+
+    /// The clusters an empty floppy keeps: those the fingerprint read, and
+    /// `more`.
+    fn fingerprinted_and(map: &Map, more: impl IntoIterator<Item = u32>) -> Vec<u32> {
+        let l = fat::build::Layout::floppy();
+        let mut v: Vec<u32> = map
+            .fingerprint
+            .iter()
+            .filter(|p| p.unit >= l.data_start())
+            .map(|p| p.unit - l.data_start() + 2)
+            .chain(more)
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    #[test]
+    fn fat_units_read_with_a_warning_keep_their_clusters() {
+        // Unit 3 of FAT 1 (unit 4), and unit 4 of FAT 2 (unit 14): FAT12
+        // entry 1365 spans units 3 and 4 of a FAT.
+        for (unit, clusters) in [(4, 1024..=1365), (14, 1365..=1706)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let image = tmp.path().join("floppy.img");
+            let disk = floppy(&[]);
+            disk.fault(unit, Fault::Suspect(0x11));
+            let (result, _) = run(&disk, &image, &allocated(), &mut never);
+            let summary = result.unwrap();
+            // Suspect, but read: the image is complete, the unit suspect.
+            assert!(summary.complete && summary.counts.suspect == 1);
+            let map = Map::load(&summary.paths.map).unwrap();
+            assert!(map.get(unit).suspect());
+            assert_eq!(kept_clusters(&map), fingerprinted_and(&map, clusters));
+        }
+    }
+
+    #[test]
+    fn a_boot_sector_read_with_a_warning_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("floppy.img");
+        let disk = floppy(&[]);
+        disk.fault(0, Fault::Suspect(0x11));
+        let (result, _) = run(&disk, &image, &allocated(), &mut never);
+        let Err(e @ Error::NotAllocatable(_)) = result else {
+            panic!("{result:?}")
+        };
+        assert!(
+            e.to_string()
+                .contains("the boot sector of disk (unit 0) could not be read cleanly"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn metadata_captured_before_as_suspect_or_conflicting_is_not_relied_on() {
+        // Imaged raw and interrupted, with the FATs captured; then made
+        // allocated. Unit 5 (unit 4 of FAT 1) was suspect, unit 14 (unit
+        // 4 of FAT 2) conflicting, unit 16 (unit 6 of FAT 2) had a reread
+        // fail.
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("floppy.img");
+        let disk = floppy(&[]);
+        let crashing = Options {
+            halt_after: Some(6),
+            ..options()
+        };
+        let (result, _) = run(&disk, &image, &crashing, &mut never);
+        assert!(matches!(result, Err(Error::Halted)), "{result:?}");
+        let path = Paths::new(&image).map;
+        let mut map = Map::load(&path).unwrap();
+        for unit in 0..19 {
+            assert_eq!(map.get(unit).state, State::Captured, "unit {unit}");
+        }
+        map.update(5, |e| e.code = 0x11);
+        map.update(14, |e| e.conflict = true);
+        map.update(16, |e| {
+            e.reread_failures = 1;
+            e.reread_code = 0x10;
+        });
+        map.save(&path).unwrap();
+        // Clusters the raw run read are kept, whatever the FAT says.
+        let l = fat::build::Layout::floppy();
+        let read_raw: Vec<u32> = (2..l.clusters() + 2)
+            .filter(|&n| map.get(l.cluster(n)).state == State::Captured)
+            .collect();
+        assert!(!read_raw.is_empty());
+
+        let (result, _) = run(&disk, &image, &allocated(), &mut never);
+        let map = Map::load(&result.unwrap().paths.map).unwrap();
+        // Unit 4 of a FAT holds entries 1366..1706, and 1365 spans units 3
+        // and 4; unit 6, 2048..2389, and 2389 spans units 6 and 7.
+        let expected = fingerprinted_and(&map, (1365..=1706).chain(2048..=2389).chain(read_raw));
+        assert_eq!(kept_clusters(&map), expected);
+    }
+
+    #[test]
+    fn a_failed_fat_unit_keeps_its_clusters_and_is_recorded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("floppy.img");
+        let disk = floppy(&[]);
+        // Unit 4 is unit 3 of the first FAT. The second copy reads, but
+        // cannot speak for the first.
+        disk.fault(
+            4,
+            Fault::Fail {
+                code: 0x10,
+                times: u32::MAX,
+            },
+        );
+        let (result, _) = run(&disk, &image, &allocated(), &mut never);
+        let summary = result.unwrap();
+        assert!(!summary.complete);
+        assert_eq!(summary.counts.failed, 1);
+        let map = Map::load(&summary.paths.map).unwrap();
+        assert_eq!(map.get(4).state, State::Failed);
+        // Copy 2 says the clusters in unit 3 are free, copy 1 cannot say,
+        // so they are read; those of other units are skipped.
+        let l = fat::build::Layout::floppy();
+        assert_eq!(map.get(l.cluster(1100)).state, State::Captured);
+        assert_eq!(map.get(l.cluster(1500)).state, State::Skipped);
     }
 }
