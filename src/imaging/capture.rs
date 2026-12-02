@@ -3411,7 +3411,8 @@ mod tests {
         // (planning interrupted, or a raw image), and fails when read
         // again to plan: its clusters are kept, it is left out of the
         // checks, and a later resume does not fail over it.
-        let earlier: [&dyn Fn(&Arc<MemoryDisk>, &Path); 2] = [
+        type Earlier<'a> = &'a dyn Fn(&Arc<MemoryDisk>, &Path);
+        let earlier: [Earlier; 2] = [
             &|disk, image| allocated_and_halted(disk, image, 3),
             &|disk, image| {
                 let crashing = Options {
