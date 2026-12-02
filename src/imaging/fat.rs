@@ -159,6 +159,19 @@ impl Entry {
     fn unused(&self) -> bool {
         self.kind == 0
     }
+
+    /// A status byte is 80h (bootable) or 00h; anything else is not a
+    /// partition table, or a damaged one.
+    fn check_status<E>(&self, what: &str) -> Result<(), Error<E>> {
+        if self.status != 0 && self.status != 0x80 {
+            return refuse(format!(
+                "{what} has status {:02X}h, neither 00h nor 80h; the partition table may be \
+                 damaged",
+                self.status
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn entries(sector: &[u8]) -> [Entry; 4] {
@@ -229,13 +242,7 @@ fn partitions<R: Reader>(r: &mut R, disk: Disk) -> Result<Vec<Found>, Error<R::E
         if e.unused() {
             continue;
         }
-        if e.status != 0 && e.status != 0x80 {
-            return refuse(format!(
-                "{location} has status {:02X}h, neither 00h nor 80h; the partition table may \
-                 be damaged",
-                e.status
-            ));
-        }
+        e.check_status(&location)?;
         let end = within(&location, e.start, e.size, 1, disk.units)?;
         taken.push((e.start, end, location.clone()));
         if EXTENDED.contains(&e.kind) {
@@ -289,10 +296,14 @@ fn overlaps<E>(taken: &mut [(u32, u32, String)]) -> Result<(), Error<E>> {
     Ok(())
 }
 
-/// The logical partitions in the extended partition `start..end`.
+/// The logical partitions in the extended partition `start..end`. Each
+/// extended boot record's logical partition must lie within its extent:
+/// the whole extended partition for the first, and for each one after,
+/// the extent the record before declared for it.
 fn logical<R: Reader>(r: &mut R, start: u32, end: u32) -> Result<Vec<Found>, Error<R::Error>> {
     let mut found = Vec::new();
     let mut at = start;
+    let mut extent_end = end;
     // Each record and its partition lie after the one before, so the chain
     // cannot loop.
     let mut after;
@@ -314,12 +325,16 @@ fn logical<R: Reader>(r: &mut R, start: u32, end: u32) -> Result<Vec<Found>, Err
             ));
         }
         after = at + 1;
+        let location = format!("partition {number}");
+        first.check_status(&location)?;
+        link.check_status(&format!(
+            "the link of the extended boot record at unit {at}"
+        ))?;
         if !first.unused() {
-            let location = format!("partition {number}");
             let Some(first_unit) = at.checked_add(first.start) else {
                 return refuse(format!("{location} starts beyond the disk"));
             };
-            let last = within(&location, first_unit, first.size, after, end)?;
+            let last = within(&location, first_unit, first.size, after, extent_end)?;
             if !(FAT_SMALL.contains(&first.kind) || FAT_32.contains(&first.kind)) {
                 return refuse(format!(
                     "{location} has type {:02X}h, which is not a FAT type",
@@ -343,12 +358,19 @@ fn logical<R: Reader>(r: &mut R, start: u32, end: u32) -> Result<Vec<Found>, Err
                 link.kind
             ));
         }
-        match start.checked_add(link.start) {
-            Some(next) if next >= after && next < end => at = next,
+        let next = start.checked_add(link.start);
+        match next.and_then(|next| Some((next, next.checked_add(link.size)?))) {
+            Some((next, next_end)) if next >= after && link.size > 0 && next_end <= end => {
+                at = next;
+                extent_end = next_end;
+            }
             _ => {
                 return refuse(format!(
-                    "the extended boot record at unit {at} links outside the extended \
-                     partition, or back before its own logical partition"
+                    "the extended boot record at unit {at} links to units {}..{}, outside \
+                     the extended partition (units {start}..{end}), or back before its own \
+                     logical partition",
+                    u64::from(start) + u64::from(link.start),
+                    u64::from(start) + u64::from(link.start) + u64::from(link.size)
                 ));
             }
         }
@@ -454,6 +476,12 @@ impl Bpb {
             }
         }
         let bps = u64::from(bytes_per_sector);
+        if !big && (root_entries == 0 || u64::from(root_entries) * 32 % bps != 0) {
+            return Err(format!(
+                "its boot sector gives {root_entries} root directory entries, which do not \
+                 fill whole sectors as FAT12 and FAT16 need"
+            ));
+        }
         let root_units = (u64::from(root_entries) * 32).div_ceil(bps);
         let data_start = u64::from(reserved) + u64::from(fats) * u64::from(fat_units) + root_units;
         if data_start >= u64::from(total) {
@@ -551,6 +579,35 @@ impl Copy {
     }
 }
 
+/// Check a FAT copy's two reserved entries, where they could be read:
+/// entry 0 is the media byte with every higher bit set, and entry 1 marks
+/// an end of chain. FAT16 and FAT32 keep two flags in entry 1, for a
+/// volume not cleanly unmounted and one with a disk error (bits 15 and 14,
+/// or 27 and 26), which may be clear.
+fn reserved_entries(copy: &Copy, bpb: &Bpb) -> Result<(), String> {
+    let (high, flags, ones) = match bpb.fat {
+        Fat::Fat12 => (0xF00, 0, 0xFFF),
+        Fat::Fat16 => (0xFF00, 0xC000, 0xFFFF),
+        Fat::Fat32 => (0x0FFF_FF00, 0x0C00_0000, 0x0FFF_FFFF),
+    };
+    let media = high | u32::from(bpb.media);
+    if let Some(v) = copy.entry(bpb.fat, 0)
+        && v != media
+    {
+        return Err(format!(
+            "begins with entry {v:X}h, not {media:X}h for the media byte {:02X}h its boot \
+             sector gives",
+            bpb.media
+        ));
+    }
+    if let Some(v) = copy.entry(bpb.fat, 1)
+        && (v | flags) < ones - 7
+    {
+        return Err(format!("has entry 1 {v:X}h, which does not end a chain"));
+    }
+    Ok(())
+}
+
 /// The FAT volume in `f`, and the units of its free clusters.
 #[allow(clippy::type_complexity)]
 fn volume<R: Reader>(
@@ -566,6 +623,15 @@ fn volume<R: Reader>(
         ));
     };
     let bpb = Bpb::parse(&boot).or_else(|why| refuse(format!("{location}: {why}")))?;
+    // A floppy's boot sector may lack the signature: the BIOS does not
+    // check it there, and early DOS floppies are not known always to have
+    // it. A partition's, or a FAT32 one's, must have it.
+    if !signed(&boot) && (f.kind.is_some() || bpb.fat == Fat::Fat32) {
+        return refuse(format!(
+            "{location}: its boot sector (unit {}) has no 55AAh signature",
+            f.start
+        ));
+    }
     if bpb.bytes_per_sector != disk.unit_size {
         return refuse(format!(
             "{location}: its boot sector gives {} bytes per sector, and the disk's units are \
@@ -583,7 +649,7 @@ fn volume<R: Reader>(
         None => true,
         Some(0x01) => bpb.fat == Fat::Fat12,
         Some(kind) if FAT_32.contains(&kind) => bpb.fat == Fat::Fat32,
-        Some(_) => bpb.fat != Fat::Fat32,
+        Some(_) => bpb.fat == Fat::Fat16,
     };
     if !agrees {
         return refuse(format!(
@@ -600,15 +666,8 @@ fn volume<R: Reader>(
             r.read(first, bpb.fat_units).map_err(Error::Read)?,
             unit_size,
         );
-        if copy.readable[0] && copy.bytes[0] != bpb.media {
-            return refuse(format!(
-                "{location}: copy {} of its FAT begins with {:02X}h, not the media byte \
-                 {:02X}h its boot sector gives",
-                i + 1,
-                copy.bytes[0],
-                bpb.media
-            ));
-        }
+        reserved_entries(&copy, &bpb)
+            .or_else(|why| refuse(format!("{location}: copy {} of its FAT {why}", i + 1)))?;
         copies.push(copy);
     }
     // Free only if every copy's whole entry was read, and is zero: a copy
@@ -1069,8 +1128,18 @@ mod tests {
     fn partitioned(parts: &[(u8, u32, u32)], units: u32) -> Memory {
         let mut disk = vec![0u8; units as usize * 512];
         build::put(&mut disk, 0, &build::table(parts));
-        let l = Layout::fat16(20_000);
-        for &(kind, start, _) in parts {
+        for &(kind, start, size) in parts {
+            // A FAT12 volume in a small partition, else a FAT16 one.
+            let l = if size < 10_000 {
+                Layout {
+                    fat: Fat::Fat12,
+                    cluster_units: 1,
+                    fat_units: 6,
+                    ..Layout::fat16(size)
+                }
+            } else {
+                Layout::fat16(20_000)
+            };
             if kind != 0x83 && start + l.total <= units {
                 build::put(&mut disk, start, &build::volume(&l, &[], start));
             }
@@ -1108,6 +1177,10 @@ mod tests {
             (
                 partitioned(&[], 100),
                 "the partition table lists no FAT partition",
+            ),
+            (
+                partitioned(&[(0x06, 63, 2_000)], 2_100),
+                "partition 1 has type 06h, and its boot sector describes FAT12",
             ),
         ];
         for (mut m, why) in cases {
@@ -1147,11 +1220,52 @@ mod tests {
             &|b| b[0x13..0x15].copy_from_slice(&3000u16.to_le_bytes()),
             "more than the 2880",
         );
-        check(&|b| b[512] = 0xF9, "copy 1 of its FAT begins with F9h");
+        check(
+            &|b| b[512] = 0xF9,
+            "copy 1 of its FAT begins with entry FF9h",
+        );
         check(
             &|b| b[(1 + 9) * 512] = 0xF9,
-            "copy 2 of its FAT begins with F9h",
+            "copy 2 of its FAT begins with entry FF9h",
         );
+        // Entry 0's higher bits, and entry 1.
+        // FAT12 packs entries 0 and 1 into bytes F0 FF FF: the low nibble
+        // of byte 1 is entry 0's high one, its high nibble entry 1's low.
+        check(&|b| b[513] = 0xF0, "begins with entry F0h, not FF0h");
+        check(
+            &|b| b[514] = 0x0F,
+            "entry 1 FFh, which does not end a chain",
+        );
+        check(&|b| b[0x11] = 0, "0 root directory entries");
+        check(&|b| b[0x11] = 100, "100 root directory entries");
+    }
+
+    #[test]
+    fn a_floppy_needs_no_boot_signature_and_a_partition_does() {
+        let l = Layout::floppy();
+        let mut bytes = build::volume(&l, &[], 0);
+        bytes[510] = 0;
+        let mut m = Memory::new(bytes);
+        assert!(run(&mut m, false).is_ok());
+
+        let mut m = partitioned(&[(0x06, 63, 20_000)], 20_100);
+        m.bytes[63 * 512 + 510] = 0;
+        assert!(refused(run(&mut m, true)).contains("(unit 63) has no 55AAh signature"));
+    }
+
+    #[test]
+    fn fat16_flags_in_entry_1_are_allowed() {
+        let fat_units = Layout::fat16(20_000).fat_units as usize;
+        for entry1 in [0xFFFF, 0x7FFF, 0xBFFF, 0x3FFF, 0xFFF8] {
+            let mut m = partitioned(&[(0x06, 63, 20_000)], 20_100);
+            for fat in [64usize, 64 + fat_units] {
+                build::set(&mut m.bytes[fat * 512..], Fat::Fat16, 1, entry1);
+            }
+            assert!(run(&mut m, true).is_ok(), "entry 1 {entry1:X}h");
+        }
+        let mut m = partitioned(&[(0x06, 63, 20_000)], 20_100);
+        build::set(&mut m.bytes[64 * 512..], Fat::Fat16, 1, 0xFFF0);
+        assert!(refused(run(&mut m, true)).contains("entry 1 FFF0h"));
     }
 
     #[test]
@@ -1208,6 +1322,65 @@ mod tests {
         let mut m = Memory::new(build::volume(&l, &[3], 0));
         let plan = run(&mut m, false).unwrap();
         assert_eq!(plan.volumes[0].free_clusters, l.clusters() - 2);
+    }
+
+    /// A disk with an extended partition at 100 of 40,000 units, holding
+    /// a FAT16 volume at 163 and an extended boot record at 20,200 linked
+    /// with `link` (type, start, size) and holding `second` at 20,263.
+    fn chained(link: (u8, u32, u32), second: (u8, u32, u32)) -> Memory {
+        let units = 50_000;
+        let mut disk = vec![0u8; units * 512];
+        build::put(&mut disk, 0, &build::table(&[(0x05, 100, 40_000)]));
+        let mut ebr = build::table(&[(0x06, 63, 20_000), link]);
+        ebr[0x1BE] = 0;
+        build::put(&mut disk, 100, &ebr);
+        let mut ebr = build::table(&[second]);
+        ebr[0x1BE] = 0;
+        build::put(&mut disk, 20_200, &ebr);
+        let l = Layout::fat16(20_000);
+        build::put(&mut disk, 163, &build::volume(&l, &[], 163));
+        let l = Layout::fat16(19_000);
+        build::put(&mut disk, 20_263, &build::volume(&l, &[], 20_263));
+        Memory::new(disk)
+    }
+
+    #[test]
+    fn extended_boot_records_are_checked() {
+        let good = |m: &mut Memory| run(m, true).map(|p| p.volumes.len());
+        assert_eq!(
+            good(&mut chained((0x05, 20_100, 19_063), (0x06, 63, 19_000))),
+            Ok(2)
+        );
+        let cases: Vec<(Memory, &str)> = vec![
+            // The second logical partition runs past its record's extent.
+            (
+                chained((0x05, 20_100, 1_000), (0x06, 63, 19_000)),
+                "partition 6 (units 20263..39263) does not fit within units 20201..21200",
+            ),
+            // The extent runs past the extended partition.
+            (
+                chained((0x05, 20_100, 30_000), (0x06, 63, 19_000)),
+                "links to units 20200..50200, outside the extended partition",
+            ),
+            (
+                chained((0x05, 20_100, 0), (0x06, 63, 19_000)),
+                "links to units 20200..20200",
+            ),
+        ];
+        for (mut m, why) in cases {
+            let got = refused(run(&mut m, true));
+            assert!(got.contains(why), "{got:?} lacks {why:?}");
+        }
+        // Status bytes, of a logical partition and of a link.
+        let mut m = chained((0x05, 20_100, 19_063), (0x06, 63, 19_000));
+        m.bytes[20_200 * 512 + 0x1BE] = 0x12;
+        assert!(refused(run(&mut m, true)).contains("partition 6 has status 12h"));
+        let mut m = chained((0x05, 20_100, 19_063), (0x06, 63, 19_000));
+        m.bytes[100 * 512 + 0x1CE] = 0x01;
+        assert!(
+            refused(run(&mut m, true))
+                .contains("the link of the extended boot record at unit 100 has status 01h")
+        );
     }
 
     #[test]
