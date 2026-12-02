@@ -1118,10 +1118,10 @@ impl<'o> Capture<'o> {
     }
 
     /// What is known of a unit, counting those read but not yet synced.
-    fn state(&self, unit: u32) -> State {
+    fn entry(&self, unit: u32) -> Entry {
         match self.pending.iter().rev().find(|(u, _)| *u == unit) {
-            Some((_, entry)) => entry.state,
-            None => self.map.get(unit).state,
+            Some(&(_, entry)) => entry,
+            None => self.map.get(unit),
         }
     }
 
@@ -1427,6 +1427,15 @@ impl<'o> Capture<'o> {
     }
 }
 
+/// Whether a captured unit's data can be relied on to plan: read without
+/// a warning, never reread differently, and no reread of it failed.
+fn trusted(entry: &Entry) -> bool {
+    entry.state == State::Captured
+        && entry.code == 0
+        && !entry.conflict
+        && entry.reread_failures == 0
+}
+
 /// Why the planner's reads stopped.
 enum Stop {
     /// The link was lost: why.
@@ -1457,21 +1466,24 @@ impl fat::Reader for Planner<'_, '_, '_> {
                 unit += 1;
                 continue;
             }
-            match c.state(unit) {
-                State::Captured => {
+            let entry = c.entry(unit);
+            match entry.state {
+                State::Captured if trusted(&entry) => {
                     out.push(Some(c.read_unit(unit).map_err(|e| Stop::Failed(e.into()))?));
                     unit += 1;
                     continue;
                 }
                 State::Missing => {}
-                State::Failed | State::Skipped => {
+                // Failed, read with a warning, reread differently or with a
+                // failure, or skipped: nothing the plan can rely on.
+                _ => {
                     out.push(None);
                     unit += 1;
                     continue;
                 }
             }
             let mut last = unit + 1;
-            while last < end.min(units) && c.state(last) == State::Missing {
+            while last < end.min(units) && c.entry(last).state == State::Missing {
                 last += 1;
             }
             let n = c.chunk(unit, last);
@@ -1480,9 +1492,11 @@ impl fat::Reader for Planner<'_, '_, '_> {
                     for (unit, code) in c.record(unit, &read).map_err(Stop::Failed)? {
                         (self.events)(&Event::UnitFailed { unit, code });
                     }
+                    // Data read with a warning (such as ECC-corrected) is
+                    // kept in the image as suspect, but not relied on.
                     out.extend(read.into_iter().map(|u| match u {
-                        Unit::Read { data, .. } => Some(data),
-                        Unit::Failed { .. } => None,
+                        Unit::Read { data, code: 0 } => Some(data),
+                        Unit::Read { .. } | Unit::Failed { .. } => None,
                     }));
                     (self.events)(&Event::Progress { counts: c.counts() });
                     c.responded().map_err(Stop::Failed)?;
@@ -2906,6 +2920,108 @@ mod tests {
         let summary = result.unwrap();
         assert_eq!((summary.counts.skipped, summary.mode), (0, Mode::Allocated));
         assert_eq!(fs::read(&image).unwrap(), disk.image());
+    }
+
+    /// The clusters of a 1.44M floppy that an image's map does not skip.
+    fn kept_clusters(map: &Map) -> Vec<u32> {
+        let l = fat::build::Layout::floppy();
+        (2..l.clusters() + 2)
+            .filter(|&n| map.get(l.cluster(n)).state != State::Skipped)
+            .collect()
+    }
+
+    /// The clusters an empty floppy keeps: those the fingerprint read, and
+    /// `more`.
+    fn fingerprinted_and(map: &Map, more: impl IntoIterator<Item = u32>) -> Vec<u32> {
+        let l = fat::build::Layout::floppy();
+        let mut v: Vec<u32> = map
+            .fingerprint
+            .iter()
+            .filter(|p| p.unit >= l.data_start())
+            .map(|p| p.unit - l.data_start() + 2)
+            .chain(more)
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    #[test]
+    fn fat_units_read_with_a_warning_keep_their_clusters() {
+        // Unit 3 of FAT 1 (unit 4), and unit 4 of FAT 2 (unit 14): FAT12
+        // entry 1365 spans units 3 and 4 of a FAT.
+        for (unit, clusters) in [(4, 1024..=1365), (14, 1365..=1706)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let image = tmp.path().join("floppy.img");
+            let disk = floppy(&[]);
+            disk.fault(unit, Fault::Suspect(0x11));
+            let (result, _) = run(&disk, &image, &allocated(), &mut never);
+            let summary = result.unwrap();
+            // Suspect, but read: the image is complete, the unit suspect.
+            assert!(summary.complete && summary.counts.suspect == 1);
+            let map = Map::load(&summary.paths.map).unwrap();
+            assert!(map.get(unit).suspect());
+            assert_eq!(kept_clusters(&map), fingerprinted_and(&map, clusters));
+        }
+    }
+
+    #[test]
+    fn a_boot_sector_read_with_a_warning_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("floppy.img");
+        let disk = floppy(&[]);
+        disk.fault(0, Fault::Suspect(0x11));
+        let (result, _) = run(&disk, &image, &allocated(), &mut never);
+        let Err(e @ Error::NotAllocatable(_)) = result else {
+            panic!("{result:?}")
+        };
+        assert!(
+            e.to_string()
+                .contains("the boot sector of disk (unit 0) could not be read cleanly"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn metadata_captured_before_as_suspect_or_conflicting_is_not_relied_on() {
+        // Imaged raw and interrupted, with the FATs captured; then made
+        // allocated. Unit 5 (unit 4 of FAT 1) was suspect, unit 14 (unit
+        // 4 of FAT 2) conflicting, unit 16 (unit 6 of FAT 2) had a reread
+        // fail.
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("floppy.img");
+        let disk = floppy(&[]);
+        let crashing = Options {
+            halt_after: Some(6),
+            ..options()
+        };
+        let (result, _) = run(&disk, &image, &crashing, &mut never);
+        assert!(matches!(result, Err(Error::Halted)), "{result:?}");
+        let path = Paths::new(&image).map;
+        let mut map = Map::load(&path).unwrap();
+        for unit in 0..19 {
+            assert_eq!(map.get(unit).state, State::Captured, "unit {unit}");
+        }
+        map.update(5, |e| e.code = 0x11);
+        map.update(14, |e| e.conflict = true);
+        map.update(16, |e| {
+            e.reread_failures = 1;
+            e.reread_code = 0x10;
+        });
+        map.save(&path).unwrap();
+        // Clusters the raw run read are kept, whatever the FAT says.
+        let l = fat::build::Layout::floppy();
+        let read_raw: Vec<u32> = (2..l.clusters() + 2)
+            .filter(|&n| map.get(l.cluster(n)).state == State::Captured)
+            .collect();
+        assert!(!read_raw.is_empty());
+
+        let (result, _) = run(&disk, &image, &allocated(), &mut never);
+        let map = Map::load(&result.unwrap().paths.map).unwrap();
+        // Unit 4 of a FAT holds entries 1366..1706, and 1365 spans units 3
+        // and 4; unit 6, 2048..2389, and 2389 spans units 6 and 7.
+        let expected = fingerprinted_and(&map, (1365..=1706).chain(2048..=2389).chain(read_raw));
+        assert_eq!(kept_clusters(&map), expected);
     }
 
     #[test]

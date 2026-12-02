@@ -34,7 +34,9 @@ pub struct Disk {
 /// Reads units for the planner.
 pub trait Reader {
     type Error;
-    /// Units `start..start + count`, each `None` if it could not be read.
+    /// Units `start..start + count`, each `None` if it could not be read
+    /// cleanly: it failed, or what was read is not to be relied on (read
+    /// with a warning, or differently on different reads).
     fn read(&mut self, start: u32, count: u32) -> Result<Vec<Option<Vec<u8>>>, Self::Error>;
 }
 
@@ -228,7 +230,7 @@ pub fn plan<R: Reader>(r: &mut R, disk: Disk) -> Result<Plan, Error<R::Error>> {
 /// The FAT partitions in the partition table, primary and logical.
 fn partitions<R: Reader>(r: &mut R, disk: Disk) -> Result<Vec<Found>, Error<R::Error>> {
     let Some(mbr) = one(r, 0)? else {
-        return refuse("unit 0, the partition table, could not be read");
+        return refuse("unit 0, the partition table, could not be read cleanly");
     };
     if !signed(&mbr) {
         return refuse("unit 0 holds no partition table (no 55AAh signature)");
@@ -310,7 +312,7 @@ fn logical<R: Reader>(r: &mut R, start: u32, end: u32) -> Result<Vec<Found>, Err
     for number in 5..5 + MAX_LOGICAL {
         let Some(ebr) = one(r, at)? else {
             return refuse(format!(
-                "unit {at}, an extended boot record, could not be read"
+                "unit {at}, an extended boot record, could not be read cleanly"
             ));
         };
         if !signed(&ebr) {
@@ -618,7 +620,7 @@ fn volume<R: Reader>(
     let location = &f.location;
     let Some(boot) = one(r, f.start)? else {
         return refuse(format!(
-            "the boot sector of {location} (unit {}) could not be read",
+            "the boot sector of {location} (unit {}) could not be read cleanly",
             f.start
         ));
     };
