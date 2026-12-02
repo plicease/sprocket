@@ -295,6 +295,10 @@ pub enum Error {
     /// The partition tables, boot sectors or FATs an allocated image's
     /// plan relied on have changed, or cannot be checked: why.
     PlanChanged(String),
+    /// What an allocated image's plan relied on no longer holds in the
+    /// map or image, so the plan was dropped and its skipped units made
+    /// missing again: why.
+    PlanDropped(String),
     /// The operator declined to continue.
     Declined(Question),
     /// The link stayed down after every restart.
@@ -360,6 +364,12 @@ impl fmt::Display for Error {
                 f,
                 "{why}. The free clusters found before may no longer be free, so this image \
                  is left as it was; image the disk to a new file"
+            ),
+            Error::PlanDropped(why) => write!(
+                f,
+                "{why}. The free clusters it found are no longer trusted: the plan is dropped, \
+                 and the units it skipped are to be read. Run again to find the free clusters \
+                 afresh, or with --mode raw to read every unit"
             ),
             Error::Declined(q) => write!(f, "stopped: {q}"),
             Error::LinkLost(why) => write!(f, "the link was lost ({why}); run again to resume"),
@@ -1224,6 +1234,42 @@ impl<'o> Capture<'o> {
         Ok(())
     }
 
+    /// Why an allocated image's plan no longer holds, if it does not:
+    /// a unit it relied on is no longer captured cleanly in the map (a
+    /// reread found it suspect or conflicting), or the image no longer
+    /// holds the bytes it relied on. Recovery passes never reread such
+    /// units, so this guards against any path that would change them.
+    fn plan_broken(&mut self) -> Result<Option<String>, Error> {
+        let Some(plan) = self
+            .map
+            .plan
+            .clone()
+            .filter(|_| self.map.mode == Mode::Allocated)
+        else {
+            return Ok(None);
+        };
+        for check in &plan.checks {
+            let mut data = Vec::new();
+            for unit in check.start..check.end {
+                if !trusted(&self.map.get(unit)) {
+                    return Ok(Some(format!(
+                        "unit {unit}, which the allocated image's plan relied on, is no longer \
+                         known to have read cleanly"
+                    )));
+                }
+                data.extend(self.read_unit(unit)?);
+            }
+            if manifest::sha256(&data) != check.sha256 {
+                return Ok(Some(format!(
+                    "the image no longer holds what the allocated image's plan relied on at \
+                     units {}..{}",
+                    check.start, check.end
+                )));
+            }
+        }
+        Ok(None)
+    }
+
     /// What is known of a unit, counting those read but not yet synced.
     fn entry(&self, unit: u32) -> Entry {
         match self.pending.iter().rev().find(|(u, _)| *u == unit) {
@@ -1520,9 +1566,19 @@ impl<'o> Capture<'o> {
         Ok(())
     }
 
-    /// Flush, write the manifest, and summarize.
+    /// Flush, write the manifest, and summarize. An allocated image whose
+    /// plan no longer holds has it dropped first, and is not summarized.
     fn finish(&mut self) -> Result<Summary, Error> {
         self.flush()?;
+        if let Some(why) = self.plan_broken()? {
+            self.map.unskip();
+            self.map.plan = None;
+            self.dirty = true;
+            self.flush()?;
+            Manifest::build(&self.map, &self.paths.image, SystemTime::now())?
+                .save(&self.paths.manifest)?;
+            return Err(Error::PlanDropped(why));
+        }
         Manifest::build(&self.map, &self.paths.image, SystemTime::now())?
             .save(&self.paths.manifest)?;
         Ok(Summary {
@@ -2491,6 +2547,15 @@ mod tests {
         assert_eq!(disk.reads().len(), reads);
     }
 
+    impl Options {
+        fn with_mode(self, mode: Mode) -> Self {
+            Options {
+                mode: Some(mode),
+                ..self
+            }
+        }
+    }
+
     fn recovering(passes: u32) -> Options {
         Options {
             recover: passes,
@@ -3169,6 +3234,124 @@ mod tests {
         assert!(matches!(result, Err(Error::PlanChanged(_))), "{result:?}");
         let map = Map::load(&Paths::new(&image).map).unwrap();
         assert!(map.plan.is_none() && map.counts().skipped == 0);
+    }
+
+    #[test]
+    fn recovering_fat_units_the_plan_did_not_rely_on_keeps_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("floppy.img");
+        let disk = floppy(&[]);
+        // Unit 4 (unit 3 of FAT 1) fails the four attempts of the first
+        // read, so its clusters are kept, then reads in recovery.
+        disk.fault(
+            4,
+            Fault::Fail {
+                code: 0x10,
+                times: 4,
+            },
+        );
+        let (result, _) = run(
+            &disk,
+            &image,
+            &recovering(1).with_mode(Mode::Allocated),
+            &mut never,
+        );
+        let summary = result.unwrap();
+        assert!(
+            summary.complete && summary.counts.failed == 0,
+            "{summary:?}"
+        );
+        let map = Map::load(&summary.paths.map).unwrap();
+        assert_eq!(map.get(4).state, State::Captured);
+        let checks = map.plan.clone().unwrap().checks;
+        assert!(checks.iter().all(|c| !(c.start..c.end).contains(&4)));
+        // Its clusters stay read: recovering it skips nothing more.
+        assert_eq!(kept_clusters(&map), fingerprinted_and(&map, 1024..=1365));
+
+        // A FAT unit suspect when planned, and conflicting on a later
+        // recovery pass: the plan did not rely on it either.
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("floppy.img");
+        let disk = floppy(&[]);
+        disk.fault(14, Fault::Suspect(0x11));
+        let (result, _) = run(&disk, &image, &allocated(), &mut never);
+        assert!(result.unwrap().complete);
+        disk.fault(14, Fault::Flaky);
+        let (result, events) = run(&disk, &image, &recovering(1), &mut never);
+        let summary = result.unwrap();
+        assert!(events.contains(&Event::Conflict { unit: 14 }), "{events:?}");
+        assert!(summary.complete && summary.mode == Mode::Allocated);
+        let map = Map::load(&summary.paths.map).unwrap();
+        assert!(map.get(14).conflict && map.plan.is_some());
+        assert_eq!(kept_clusters(&map), fingerprinted_and(&map, 1365..=1706));
+        // And it resumes with its plan checked.
+        let (result, events) = run(&disk, &image, &options(), &mut never);
+        assert!(result.unwrap().complete);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::CheckingPlan { .. }))
+        );
+    }
+
+    #[test]
+    fn a_plan_whose_metadata_is_no_longer_trusted_is_dropped() {
+        // As if a reread had made a unit the plan relied on conflicting,
+        // or changed the image's copy of it.
+        let tamper: [&dyn Fn(&Path); 2] = [
+            &|image| {
+                let path = Paths::new(image).map;
+                let mut map = Map::load(&path).unwrap();
+                map.update(5, |e| e.conflict = true);
+                map.save(&path).unwrap();
+            },
+            &|image| {
+                let mut bytes = fs::read(image).unwrap();
+                bytes[5 * 512] ^= 0xFF;
+                fs::write(image, bytes).unwrap();
+            },
+        ];
+        for (i, tamper) in tamper.iter().enumerate() {
+            let tmp = tempfile::tempdir().unwrap();
+            let image = tmp.path().join("floppy.img");
+            let disk = floppy(&[2, 3]);
+            allocated_and_halted(&disk, &image, 6);
+            tamper(&image);
+            let (result, _) = run(&disk, &image, &options(), &mut never);
+            let Err(e @ Error::PlanDropped(_)) = result else {
+                panic!("{i}: {result:?}")
+            };
+            assert!(
+                e.to_string()
+                    .contains("Run again to find the free clusters afresh"),
+                "{e}"
+            );
+            let map = Map::load(&Paths::new(&image).map).unwrap();
+            assert!(map.plan.is_none() && map.counts().skipped == 0, "{i}");
+            assert!(!map.complete());
+            let json: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(Paths::new(&image).manifest).unwrap())
+                    .unwrap();
+            assert_eq!(json["status"], "incomplete", "{i}");
+            assert!(json.get("plan").is_none(), "{i}");
+
+            // Run again, it plans afresh from the disk. With unit 5 now
+            // conflicting, its clusters are kept and the rest skipped; with
+            // the image's copy of unit 5 unlike the disk's, it refuses.
+            let (result, _) = run(&disk, &image, &options(), &mut never);
+            if i == 0 {
+                let summary = result.unwrap();
+                assert!(summary.complete && summary.counts.skipped > 2000);
+                let map = Map::load(&summary.paths.map).unwrap();
+                assert_eq!(fs::read(&image).unwrap(), expected(&disk, &map));
+                assert_eq!(
+                    kept_clusters(&map),
+                    fingerprinted_and(&map, (2..4).chain(1365..=1706))
+                );
+            } else {
+                assert!(matches!(result, Err(Error::PlanChanged(_))), "{result:?}");
+            }
+        }
     }
 
     #[test]
